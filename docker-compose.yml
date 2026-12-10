@@ -1,0 +1,13 @@
+# 서버에서 상시 실행:  docker compose up -d --build
+# 브라우저:            http://<서버 IP>:8000
+services:
+  calib:
+    build: .
+    image: basler_calib_auto:latest
+    restart: unless-stopped
+    network_mode: host            # GigE 카메라 검색에 필요 (Linux). 포트는 app.yaml server.port
+    environment:
+      BCA_ARGS: "--fake"          # 실제 카메라 연결 후에는 "" 로 바꾼다
+    volumes:
+      - ./config:/app/config      # 설정은 호스트에서 수정
+      - ./data:/app/data          # 캡처 이미지 / 결과 보존

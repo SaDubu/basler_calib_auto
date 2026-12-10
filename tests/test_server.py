@@ -1,0 +1,160 @@
+"""웹 서버 API 테스트 (임시 카메라 = FakeCamera, 실제 카메라 불필요)."""
+import copy
+import shutil
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from core import CONFIG_DIR
+from app.server import create_app
+from app.service import CalibService
+
+
+@pytest.fixture()
+def cfg_dir(tmp_path):
+    """설정 폴더 복사본 (프로파일 선택 테스트가 원본 app.yaml 을 바꾸지 않게)."""
+    d = tmp_path / "config"
+    shutil.copytree(CONFIG_DIR, d)
+    return d
+
+
+@pytest.fixture()
+def client(tmp_path, cfg_dir):
+    """임시 카메라로 서버 + 서비스 시작. 테스트 속도를 위해 해상도를 절반으로."""
+    svc = CalibService(fake=True, data_root=tmp_path / "data", config_dir=cfg_dir,
+                       stream_width=640, fake_speed=0.6)
+    _shrink = svc._open_camera
+
+    def open_small(dev, profile=None):
+        """해상도를 절반으로 줄인 프로파일로 연다 (화각은 같게)."""
+        from core import load_profile
+        prof = copy.deepcopy(profile or load_profile(dev.get("profile"), cfg_dir))
+        prof.sensor.width, prof.sensor.height, prof.sensor.pixel_size_um = 1296, 972, 4.4
+        _shrink(dev, profile=prof)
+    svc._open_camera = open_small
+    svc.calib_cfg["capture"]["target_images"] = 15
+    with TestClient(create_app(svc)) as c:
+        c.svc = svc
+        yield c
+
+
+def wait_for(fn, timeout=60.0, step=0.1):
+    """fn() 이 참이 될 때까지 기다린다."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        v = fn()
+        if v:
+            return v
+        time.sleep(step)
+    raise TimeoutError
+
+
+def test_devices_list_placeholders_and_connect(client):
+    """임시 카메라 목록이 나오고, 자동 연결/다른 카메라 연결/연결 끊기가 되는지."""
+    r = client.get("/api/camera/devices").json()
+    ids = [d["id"] for d in r["devices"]]
+    assert ids[:3] == ["placeholder:TEMP-0001", "placeholder:TEMP-0002", "placeholder:TEMP-0003"]
+    assert r["connected"] == "placeholder:TEMP-0001"            # auto_connect: 첫 항목
+    r = client.post("/api/camera/connect", json={"device_id": "placeholder:TEMP-0002"}).json()
+    assert r["connected"] and r["info"]["serial"] == "TEMP-0002" and r["simulated"]
+    assert client.post("/api/camera/connect", json={"device_id": "nope"}).status_code == 400
+    assert client.post("/api/camera/disconnect").json()["connected"] is False
+    assert client.post("/api/session/start").status_code == 400  # 연결 안 됨
+
+
+def test_frame_and_stream(client):
+    """JPEG 한 장과 MJPEG 스트림이 나오는지."""
+    wait_for(lambda: client.svc.latest_raw() is not None)
+    r = client.get("/api/frame.jpg")
+    assert r.status_code == 200 and r.content[:2] == b"\xff\xd8"
+    with client.stream("GET", "/api/stream.mjpg?max_frames=2") as s:
+        body = b"".join(s.iter_bytes())
+    assert body.count(b"--frame") == 2
+
+
+def test_no_result_edit_api(client):
+    """결과 수정/삭제 API 는 없어야 한다."""
+    for m in ("put", "patch", "delete"):
+        assert getattr(client, m)("/api/results/TEMP-0001/x").status_code in (404, 405)
+
+
+def test_full_guided_session_to_result(client):
+    """웹 API 로 세션 시작 → 자동 촬영 → 자동 캘리브레이션 → 결과 조회/다운로드/사용 지정까지 전체 흐름."""
+    svc = client.svc
+    wait_for(lambda: svc.latest_raw() is not None)
+    s = client.post("/api/session/start").json()
+    assert s["state"] == "capturing" and s["session"]["captured"] == 0
+    assert client.post("/api/session/start").status_code == 400  # 중복 시작
+    with client.websocket_connect("/ws/status") as ws:
+        assert ws.receive_json()["state"] == "capturing"
+    # 가상의 손이 가이드를 따라가서 15장 자동 촬영 -> 자동 캘리브레이션 -> 저장
+    wait_for(lambda: client.get("/api/session/status").json()["state"] == "done", timeout=240, step=0.5)
+    st = client.get("/api/session/status").json()
+    cal = st["last_calibration"]
+    assert cal["saved"]["serial"] == "TEMP-0001" and cal["rms"] < 0.3
+    name = st["session"]["captures"][0]
+    assert client.get(f"/api/session/images/{name}").content[:2] == b"\xff\xd8"
+    assert client.get("/api/session/images/..%2Fsession.json").status_code == 404
+
+    rows = client.get("/api/results").json()
+    assert len(rows) == 1 and rows[0]["integrity"] and rows[0]["passed"]
+    ser, ver = rows[0]["serial"], rows[0]["version"]
+    d = client.get(f"/api/results/{ser}/{ver}").json()
+    assert len(d["camera_matrix"]) == 3 and "calibration.yaml" in d["files"]
+    assert d["report"]["meta"]["source"] == "web"
+    assert client.get(f"/api/results/{ser}/{ver}/files/calibration.yaml").status_code == 200
+    assert client.get(f"/api/results/{ser}/{ver}/files/..%2F..%2Fx").status_code == 404
+    z = client.get(f"/api/results/{ser}/{ver}/download.zip")
+    assert z.status_code == 200 and z.content[:2] == b"PK"
+    assert client.get(f"/api/results/{ser}/{ver}/undistort.jpg").content[:2] == b"\xff\xd8"
+    assert client.post(f"/api/results/{ser}/{ver}/activate").status_code == 200
+    assert client.get("/api/results").json()[0]["active"]
+    assert client.get("/api/results/../etc").status_code == 404
+
+
+def test_tampered_result_cannot_be_activated(client):
+    """저장 후 고친 결과는 무결성 실패로 표시되고 '사용할 버전'으로 지정할 수 없는지."""
+    svc = client.svc
+    from calib import save_result
+    from calib.solver import calibrate
+    import numpy as np
+    board = svc.board
+    K = svc.profile.approx_camera_matrix()
+    # 간단한 합성 결과 저장 후 파일을 고친다
+    from core.fake import random_pose
+    import cv2
+    rng = np.random.default_rng(0)
+    obj, img = [], []
+    for _ in range(5):
+        r, t = random_pose(board, K, svc.profile.image_size, rng)
+        p, _ = cv2.projectPoints(board.object_points(), r, t, K, np.zeros(5))
+        obj.append(board.object_points())
+        img.append(p.astype(np.float32))
+    res = calibrate(obj, img, svc.profile.image_size)
+    path = save_result(res, svc.results_root, "TEMP-0009")
+    f = path / "calibration.yaml"
+    f.chmod(0o644)
+    f.write_text(f.read_text().replace("rms_reprojection_error", "rms_reprojection_error "))
+    row = next(r for r in client.get("/api/results").json() if r["serial"] == "TEMP-0009")
+    assert row["integrity"] is False
+    assert client.post(f"/api/results/TEMP-0009/{path.name}/activate").status_code == 400
+
+
+def test_profile_select_keeps_comments(client, cfg_dir):
+    """프로파일 선택이 app.yaml 의 주석을 보존하고, 없는 이름은 거부하는지."""
+    r = client.get("/api/profiles").json()
+    assert r["active"] == "aca2500-14gm" and r["profiles"][0]["approx_K"]
+    before = (cfg_dir / "app.yaml").read_text(encoding="utf-8")
+    assert client.post("/api/profiles/active", json={"name": "aca2500-14gm"}).status_code == 200
+    after = (cfg_dir / "app.yaml").read_text(encoding="utf-8")
+    assert before == after                                   # 같은 이름이면 내용 그대로 (주석 보존)
+    assert client.post("/api/profiles/active", json={"name": "nope"}).status_code == 400
+
+
+def test_index_page(client):
+    """웹 화면과 정적 파일이 나오는지."""
+    r = client.get("/")
+    assert r.status_code == 200 and "카메라 캘리브레이션" in r.text
+    assert client.get("/static/app.js").status_code == 200

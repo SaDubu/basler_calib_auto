@@ -1,0 +1,32 @@
+# Basler acA2500-14gm 카메라 프로파일
+# 참고 문서: https://docs.baslerweb.com/aca2500-14gm
+#
+# 이 파일은 사람이 수정하는 "설정"이다. 캘리브레이션 결과(K, 왜곡 계수)는 여기에 넣지 않는다.
+# 결과는 캘리브레이션 실행으로만 data/results/ 아래에 생성된다.
+
+camera:
+  model: acA2500-14gm        # 카메라 모델명. 연결된 카메라와 다르면 경고만 출력
+  serial: null               # 특정 카메라만 쓸 때 시리얼 번호(문자열). null 이면 처음 찾은 카메라
+  ip: null                   # GigE 카메라 IP 로 지정할 때 (예: "192.168.1.10"). serial 보다 우선
+  interface: GigE            # GigE / USB3 (참고용)
+
+sensor:
+  width: 2592                # 가로 해상도 (px)
+  height: 1944               # 세로 해상도 (px)
+  pixel_size_um: 2.2         # 픽셀 크기 (µm). 가이드용 근사 카메라 행렬 계산에 사용
+  shutter: rolling           # rolling / global. rolling 이면 정지 확인 기준을 엄격하게 적용
+
+lens:
+  # 렌즈 표기값. 렌즈를 바꾸면 수정할 것. (C-mount 렌즈는 카메라와 별개)
+  focal_length_mm: 12.0      # 렌즈 공칭 초점거리 (mm). 가이드/기울기 추정용 근사값(fx ≈ 5455 px)에만 사용
+
+acquisition:
+  pixel_format: Mono8        # Mono8 / Mono12 (캘리브레이션은 Mono8 로 충분)
+  exposure_us: 5000          # 노출 시간 (µs). 손으로 들고 찍을 때는 5 ms 이하 권장
+  gain_db: 0.0               # 게인 (dB). 이 모델은 GainRaw 를 쓰므로 근사 변환해서 적용
+  frame_rate: 10.0           # 프레임 속도 (fps). 최대 약 14 fps (5MP, Mono8)
+
+gige:
+  packet_size: 1500          # GevSCPSPacketSize (bytes). 점보 프레임을 켜면 8192~9000 권장
+  inter_packet_delay: 0      # GevSCPD (ticks). 프레임이 깨지면 값을 올린다
+  heartbeat_timeout_ms: 3000 # 디버깅 중 끊김 방지용 하트비트 타임아웃

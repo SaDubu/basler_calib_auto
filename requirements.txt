@@ -1,0 +1,10 @@
+# basler_calib_auto 의존성
+pypylon>=4.0          # Basler pylon SDK Python 래퍼 (pylon 런타임 포함)
+opencv-python>=4.8    # 체커보드 검출, 캘리브레이션
+numpy>=1.24
+pyyaml>=6.0           # 카메라 프로파일/설정 파일
+pytest>=8.0           # 테스트
+pillow>=10.0          # 미리보기 창에 한글 표시
+fastapi>=0.110        # 웹 서버
+uvicorn[standard]>=0.29   # 웹 서버 실행 (WebSocket 포함)
+httpx>=0.27           # 웹 API 테스트 (TestClient)

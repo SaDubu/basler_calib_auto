@@ -1,0 +1,415 @@
+// basler_calib_auto 웹 화면 (의존성 없음)
+"use strict";
+
+// CSS 선택자로 요소 하나를 찾는다.
+const $ = (s) => document.querySelector(s);
+// 서버에서 받은 글자를 HTML 에 넣기 전에 특수문자를 바꾼다 (화면 깨짐/스크립트 삽입 방지).
+//   v: 아무 값 → 반환: 안전한 문자열
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// 숫자를 소수점 d 자리 문자열로, 숫자가 아니면 '-'.
+//   v: 숫자, d: 소수점 자리 수 (기본 3) → 반환: 문자열
+const fmt = (v, d = 3) => (typeof v === "number" ? v.toFixed(d) : "-");
+
+// 서버 API 호출 (JSON). 실패하면 서버가 보낸 오류 문구로 예외를 낸다.
+//   path: '/api/...' 경로, opts: {method, body} (body 는 JSON 으로 보냄) → 반환: 응답 JSON
+async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    method: opts.method || "GET",
+    headers: opts.body ? { "Content-Type": "application/json" } : {},
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || r.statusText);
+  return data;
+}
+
+// 화면 아래에 잠깐 알림을 띄운다 (info=true 면 초록, 아니면 빨강).
+//   msg: 보여줄 문구, info: true 면 성공(초록) 알림
+function toast(msg, info = false) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = info ? "info" : "";
+  t.style.display = "block";
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => (t.style.display = "none"), 4000);
+}
+
+// 버튼 동작용 POST 호출: 성공하면 알림, 실패하면 오류 알림을 띄우고 null.
+//   path: POST 경로, body: 요청 JSON (없으면 null), okMsg: 성공 알림 문구 (없으면 알림 없음)
+//   반환: 응답 JSON, 실패하면 null
+async function act(path, body, okMsg) {
+  try {
+    const r = await api(path, { method: "POST", body });
+    if (okMsg) toast(okMsg, true);
+    return r;
+  } catch (e) {
+    toast(e.message);
+    return null;
+  }
+}
+
+// ------------------------------------------------------------------ 탭
+document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === b));
+  document.querySelectorAll(".tab-page").forEach((p) =>
+    p.classList.toggle("active", p.id === "tab-" + b.dataset.tab));
+  if (!location.hash.startsWith("#" + b.dataset.tab)) history.replaceState(null, "", "#" + b.dataset.tab);
+  if (b.dataset.tab === "results") loadResults();
+  if (b.dataset.tab === "settings") loadProfiles();
+}));
+
+// ------------------------------------------------------------------ 영상
+// MJPEG 실시간 영상을 연결한다. 끊기면 1.5초 뒤 다시 연결.
+function startStream() {
+  // 끊기면 다시 붙는다 (서버 재시작 등)
+  const img = $("#stream");
+  img.onerror = () => setTimeout(startStream, 1500);
+  img.src = "/api/stream.mjpg?t=" + Date.now();
+}
+
+// ------------------------------------------------------------------ 카메라 선택 / 연결
+// 카메라 목록(실제 + 임시)을 받아 선택 상자를 채운다.
+async function loadDevices() {
+  try {
+    const r = await api("/api/camera/devices");
+    const sel = $("#deviceSelect");
+    const prev = sel.value;
+    sel.innerHTML = r.devices.map((d) =>
+      `<option value="${esc(d.id)}" ${d.connected ? "selected" : ""}>` +
+      `${esc(d.name)} · ${esc(d.serial)}${d.placeholder ? " (임시)" : ""}${d.connected ? " ✓" : ""}</option>`
+    ).join("") || `<option value="">카메라 없음</option>`;
+    if (!r.connected && prev && r.devices.some((d) => d.id === prev)) sel.value = prev;
+    const notes = [];
+    if (r.devices.some((d) => d.placeholder))
+      notes.push("(임시) 항목은 실제 카메라 연결 전 시험용으로, 합성 영상이 나옵니다.");
+    if (r.pylon_error) notes.push("실제 카메라 검색 실패: " + r.pylon_error);
+    $("#deviceNote").textContent = notes.join(" ");
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+$("#btnRefresh").onclick = loadDevices;
+$("#btnConnect").onclick = async () => {
+  const id = $("#deviceSelect").value;
+  if (!id) return;
+  $("#btnConnect").disabled = true;
+  if (await act("/api/camera/connect", { device_id: id }, "연결했습니다")) loadDevices();
+  $("#btnConnect").disabled = false;
+};
+$("#btnDisconnect").onclick = async () => {
+  if (await act("/api/camera/disconnect", null, "연결을 끊었습니다")) loadDevices();
+};
+
+// ------------------------------------------------------------------ 세션 버튼
+$("#btnStart").onclick = () => act("/api/session/start");
+$("#btnStop").onclick = () => act("/api/session/stop");
+$("#btnSkip").onclick = () => act("/api/session/skip");
+$("#btnCapture").onclick = () => act("/api/session/capture", null, "촬영했습니다");
+$("#btnCalibrate").onclick = () => act("/api/calibrate", null, "계산을 시작했습니다");
+
+// ------------------------------------------------------------------ 상태 표시
+const STATE_KO = {
+  idle: "대기 중", capturing: "가이드 촬영 중", calibrating: "캘리브레이션 계산 중…",
+  done: "완료 (결과 저장됨)", stopped: "중지됨",
+};
+const CHECKS = [["iou", "위치"], ["tilt", "기울기"], ["roll", "수평"], ["still", "정지"], ["sharp", "선명"]];
+const POSE_CELL = { top_far: 1, left_far: 3, front: 4, right_far: 5, bottom_far: 7 };
+let lastSavedKey = null;
+
+// WebSocket 으로 받은 상태로 화면 오른쪽(카메라 칩, 버튼 활성화, 진행률, 판정 칩, 안내)을 갱신한다.
+//   s: /ws/status 가 보낸 상태 {camera, state, session, frame, last_calibration, banner}
+function renderStatus(s) {
+  const cam = s.camera;
+  const chip = $("#camChip");
+  if (cam.connected) {
+    const i = cam.info || {};
+    chip.textContent = `● ${i.model || ""} · ${i.serial || ""}${cam.simulated ? " (임시·합성 영상)" : ""} · ${fmt(cam.fps, 1)} fps`;
+    chip.className = "chip ok";
+  } else {
+    chip.textContent = cam.error ? "● 연결 실패" : "● 연결 안 됨";
+    chip.title = cam.error || "";
+    chip.className = "chip err";
+  }
+
+  const st = s.state;
+  const sess = s.session;
+  const capturing = st === "capturing";
+  const busy = capturing || st === "calibrating";
+  $("#btnStart").disabled = !cam.connected || busy;
+  $("#btnStop").disabled = !capturing;
+  $("#btnSkip").disabled = !capturing;
+  $("#btnCapture").disabled = !capturing;
+  $("#btnCalibrate").disabled = !(sess && sess.can_calibrate && (capturing || st === "stopped"));
+  $("#btnConnect").disabled = busy;
+  $("#btnDisconnect").disabled = busy || !cam.connected;
+  $("#deviceSelect").disabled = busy;
+  $("#stateLine").textContent = (STATE_KO[st] || st) + (s.banner ? " · " + s.banner : "");
+
+  if (sess) {
+    renderThumbs(sess);
+    const pct = Math.min(100, (100 * sess.captured) / sess.target_images);
+    $("#progBar").style.width = pct + "%";
+    $("#progText").textContent = `${sess.captured} / ${sess.target_images}장 (최소 ${sess.min_images}장)`;
+  } else {
+    $("#progBar").style.width = "0";
+    $("#thumbs").innerHTML = "";
+    lastCount = -1;
+    $("#progText").textContent = "촬영 시작을 누르면 화면의 주황 점선에 보드를 맞추세요. 조건이 맞으면 자동으로 찍힙니다.";
+  }
+
+  const f = s.frame;
+  $("#checks").innerHTML = CHECKS.map(([k, ko]) => {
+    const ok = f && f[k] && f[k].ok;
+    return `<span class="${ok ? "ok" : ""}">${ok ? "●" : "○"} ${ko}</span>`;
+  }).join("");
+  $("#hint").textContent = f ? (f.all_ok ? "그대로! 곧 촬영합니다" : (f.hints[0] || "")) : "";
+
+  renderMap(sess);
+  renderCal(s.last_calibration);
+}
+
+// 진행 지도: 3x3 위치마다 작은 십자(가운데=정면, 상하좌우=기울임)로 목표 상태를 칠한다.
+// 촬영된 사진 축소본 (최근 10장). 새 사진이 찍히면 카드가 잠깐 초록으로 깜빡인다.
+let lastCount = -1;
+//   sess: 상태의 session (captures = 찍은 사진 이름 목록)
+function renderThumbs(sess) {
+  const n = sess.captures.length;
+  if (n === lastCount) return;
+  if (lastCount >= 0 && n > lastCount) {
+    const card = $("#btnStart").closest(".card");
+    card.classList.remove("flash"); void card.offsetWidth; card.classList.add("flash");
+  }
+  lastCount = n;
+  $("#thumbs").innerHTML = sess.captures.slice(-10).map((nm) =>
+    `<img src="/api/session/images/${encodeURIComponent(nm)}?w=160" title="${esc(nm)}" alt="">`).join("");
+}
+
+//   sess: 상태의 session (grid, targets, current). 없으면 지도를 비운다
+function renderMap(sess) {
+  const map = $("#map");
+  if (!sess) { map.innerHTML = ""; return; }
+  const [gc, gr] = sess.grid;
+  map.style.gridTemplateColumns = `repeat(${gc}, 1fr)`;
+  const cells = {};
+  for (const t of sess.targets) {
+    const cls = t.done ? "done" : t.recapture ? "re" : t.skipped ? "skip" :
+      t.id === sess.current ? "cur" : "t";
+    (cells[t.pos.join(",")] ||= {})[POSE_CELL[t.pose]] = cls;
+  }
+  let html = "";
+  for (let r = 0; r < gr; r++) for (let c = 0; c < gc; c++) {
+    const m = cells[`${c},${r}`] || {};
+    html += `<div class="pos">${[...Array(9).keys()].map((k) =>
+      `<i class="${m[k] ? (m[k] === "t" ? "t" : "t " + m[k]) : ""}"></i>`).join("")}</div>`;
+  }
+  map.innerHTML = html;
+}
+
+// 마지막 캘리브레이션 결과 카드 (합격 여부, RMS, 재촬영 필요 수, 저장된 결과로 가는 링크).
+//   c: last_calibration {rms, coverage, n_images, removed, recapture, passed, saved} 또는 {error}
+function renderCal(c) {
+  const card = $("#calCard");
+  if (!c) { card.hidden = true; renderCal.last = null; return; }
+  card.hidden = false;
+  if (c.error) { $("#calInfo").innerHTML = `<span class="badge fail">✕ 실패</span> ${esc(c.error)}`; return; }
+  const badge = c.passed ? `<span class="badge pass">✓ 합격</span>` : `<span class="badge fail">✕ 불합격</span>`;
+  let html = `<div class="big">RMS ${fmt(c.rms)} px ${badge}</div>` +
+    `커버리지 ${Math.round(c.coverage * 100)}% · 사진 ${c.n_images}장` + (c.removed ? ` · 제거 ${c.removed}장` : "");
+  if (c.recapture) html += `<br>재촬영 필요 ${c.recapture}개 (진행 지도의 빨간 칸). 촬영이 이어집니다.`;
+  if (c.saved) {
+    html += `<br>저장: ${esc(c.saved.serial)} / ${esc(c.saved.version)}` +
+      `<button id="openSaved" class="wide primary">결과 자세히 보기 (K, 왜곡 계수, 사진별 오차)</button>`;
+    const key = c.saved.serial + "/" + c.saved.version;
+    if (key !== lastSavedKey) { lastSavedKey = key; toast("결과를 저장했습니다: " + key, true); }
+  }
+  if (html === renderCal.last) return;   // 같은 내용이면 다시 그리지 않는다 (버튼이 계속 새로 생기지 않게)
+  renderCal.last = html;
+  $("#calInfo").innerHTML = html;
+  const a = $("#openSaved");
+  if (a) a.onclick = (e) => {
+    document.querySelector('.tab[data-tab="results"]').click();
+    showResult(c.saved.serial, c.saved.version);
+  };
+}
+
+// 상태 WebSocket 연결. 끊기면 다시 연결.
+function connectWs() {
+  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws/status");
+  ws.onmessage = (e) => renderStatus(JSON.parse(e.data));
+  ws.onclose = () => setTimeout(connectWs, 1500);
+}
+
+// ------------------------------------------------------------------ 결과 (조회 전용)
+let selected = null;
+
+// 결과 버전 목록 표를 채운다 (조회 전용).
+async function loadResults() {
+  try {
+    const rows = await api("/api/results");
+    $("#resultTable tbody").innerHTML = rows.map((r) => `
+      <tr data-s="${esc(r.serial)}" data-v="${esc(r.version)}"
+          class="${selected && selected[0] === r.serial && selected[1] === r.version ? "sel" : ""}">
+        <td>${esc(r.serial)}</td><td>${esc(r.version)}</td><td>${fmt(r.rms)}</td><td>${r.n_images ?? "-"}</td>
+        <td>${r.passed ? '<span class="badge pass">✓ 합격</span>' : '<span class="badge fail">✕ 불합격</span>'}
+            ${r.integrity ? "" : '<span class="badge warn">⚠ 변경됨</span>'}</td>
+        <td>${r.active ? '<span class="badge active">사용 중</span>' : ""}</td>
+      </tr>`).join("") || `<tr><td colspan="6" class="note">아직 결과가 없습니다.</td></tr>`;
+    document.querySelectorAll("#resultTable tbody tr[data-s]").forEach((tr) =>
+      tr.addEventListener("click", () => showResult(tr.dataset.s, tr.dataset.v)));
+  } catch (e) {
+    toast(e.message);
+  }
+}
+$("#btnResultsRefresh").onclick = loadResults;
+
+// 행렬(2차원 배열)을 표로 그린다.
+//   m: 2차원 숫자 배열 → 반환: <table> HTML
+function matrixHtml(m) {
+  return `<table class="mat">${m.map((row) =>
+    `<tr>${row.map((v) => `<td>${Number(v).toFixed(3)}</td>`).join("")}</tr>`).join("")}</table>`;
+}
+
+// 사진별 재투영 오차 막대그래프 (한 계열, 기준선 = 이상치 기준). 막대에 마우스를 올리면 값 표시.
+//   perView: {사진 이름: 오차 px}, thr: 이상치 기준 px (점선), removed: {사진 이름: 제거 정보}
+//   반환: <svg> HTML
+function errorChart(perView, thr, removed) {
+  const names = Object.keys(perView);
+  if (!names.length) return "";
+  const vals = names.map((n) => perView[n]);
+  const all = vals.concat(Object.values(removed).map((r) => r.error_px));
+  const ymax = Math.max(thr || 0, ...all) * 1.15 || 1;
+  const W = 720, H = 220, L = 44, B = 26, T = 10, R = 8;
+  const pw = W - L - R, ph = H - T - B;
+  const n = names.length + Object.keys(removed).length;
+  const bw = pw / n;
+  const y = (v) => T + ph - (v / ymax) * ph;
+  const bar = (x, v, cls, label) => {
+    const h = Math.max(1, (v / ymax) * ph), w = Math.max(2, bw - 2), r = Math.min(4, w / 2);
+    const x0 = x + 1, y0 = T + ph - h;
+    // 위쪽 모서리만 둥글게 (기준선 쪽은 평평)
+    return `<path class="bar" fill="${cls}" d="M${x0},${T + ph} V${y0 + r} Q${x0},${y0} ${x0 + r},${y0}
+      H${x0 + w - r} Q${x0 + w},${y0} ${x0 + w},${y0 + r} V${T + ph} Z"><title>${esc(label)}: ${v.toFixed(3)} px</title></path>`;
+  };
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="사진별 재투영 오차">`;
+  for (const t of [0, 0.5, 1]) {
+    const v = ymax * t;
+    s += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#33373d"/>` +
+      `<text x="${L - 6}" y="${y(v) + 4}" fill="#9aa1a9" font-size="11" text-anchor="end">${v.toFixed(2)}</text>`;
+  }
+  let i = 0;
+  for (const nme of names) s += bar(L + bw * i++, perView[nme], "#4c8dd6", nme);
+  for (const [nme, r] of Object.entries(removed)) s += bar(L + bw * i++, r.error_px, "#7a4a4a", nme + " (제거됨)");
+  if (thr) s += `<line x1="${L}" x2="${W - R}" y1="${y(thr)}" y2="${y(thr)}" stroke="#f0a030" stroke-dasharray="5 4"/>` +
+    `<text x="${W - R}" y="${y(thr) - 4}" fill="#f0a030" font-size="11" text-anchor="end">이상치 기준 ${thr.toFixed(2)} px</text>`;
+  s += `<text x="${L}" y="${H - 6}" fill="#9aa1a9" font-size="11">사진 ${names.length}장` +
+    (Object.keys(removed).length ? ` + 제거 ${Object.keys(removed).length}장(어두운 막대)` : "") + `</text></svg>`;
+  return s;
+}
+
+// 결과 한 버전의 상세(K, 왜곡 계수, 오차 그래프, 제거 사진, 반복 기록, 사용한 설정)를 그린다.
+// 여기서 할 수 있는 동작은 '사용할 버전 지정', '다운로드', '왜곡 보정 미리보기' 뿐이다.
+//   serial: 카메라 시리얼, version: 결과 버전 폴더 이름
+async function showResult(serial, version) {
+  selected = [serial, version];
+  history.replaceState(null, "", `#results/${encodeURIComponent(serial)}/${encodeURIComponent(version)}`);
+  document.querySelectorAll("#resultTable tbody tr").forEach((tr) =>
+    tr.classList.toggle("sel", tr.dataset.s === serial && tr.dataset.v === version));
+  const box = $("#resultDetail");
+  box.innerHTML = `<p class="note">불러오는 중…</p>`;
+  let d;
+  try { d = await api(`/api/results/${encodeURIComponent(serial)}/${encodeURIComponent(version)}`); }
+  catch (e) { box.innerHTML = `<p>${esc(e.message)}</p>`; return; }
+  const rep = d.report || {}, meta = rep.meta || {}, sum = rep.summary || {};
+  const base = `/api/results/${encodeURIComponent(serial)}/${encodeURIComponent(version)}`;
+  const removed = Object.fromEntries((rep.removed || []).map((r) => [r.name, r]));
+  const lastThr = (rep.removed || []).map((r) => r.threshold_px).pop();
+  const thr = lastThr || (meta.calibration_config && meta.calibration_config.outlier &&
+    meta.calibration_config.outlier.min_error_px);
+  const dist = d.dist_coeffs;
+  const distNames = ["k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6"];
+  box.innerHTML = `
+    <h2>${esc(serial)} / ${esc(version)}
+      ${meta.passed ? '<span class="badge pass">✓ 합격</span>' : '<span class="badge fail">✕ 불합격</span>'}
+      ${d.active ? '<span class="badge active">사용 중</span>' : ""}
+      ${d.integrity ? "" : '<span class="badge warn">⚠ 저장 후 변경됨</span>'}</h2>
+    ${d.integrity ? "" : `<p class="note">⚠ ${esc(d.integrity_error)}</p>`}
+    <div class="actions">
+      <button id="btnActivate" ${d.active || !d.integrity ? "disabled" : ""}>이 버전을 사용</button>
+      <a href="${base}/download.zip"><button>전체 다운로드 (zip)</button></a>
+      <a href="${base}/files/calibration.yaml"><button>calibration.yaml</button></a>
+      <button id="btnUndist">왜곡 보정 미리보기</button>
+    </div>
+    <div class="kv">
+      <div>RMS 재투영 오차</div><div><b>${fmt(d.rms, 4)}</b> px (기준 ≤ ${fmt(meta.acceptance && meta.acceptance.max_rms_px, 2)} px)</div>
+      <div>커버리지</div><div>${rep.coverage != null ? Math.round(rep.coverage * 100) + "%" : "-"}</div>
+      <div>사용한 사진</div><div>${sum.n_images ?? "-"}장 ${rep.removed && rep.removed.length ? `(제거 ${rep.removed.length}장)` : ""}</div>
+      <div>이미지 크기</div><div>${d.image_size.join(" × ")}</div>
+      <div>카메라</div><div>${esc((meta.camera && meta.camera.model) || "")} ${esc(serial)}</div>
+      <div>프로파일 / 보드</div><div>${esc(meta.profile && meta.profile.name)} / ${esc(meta.board && meta.board.name)}
+        (${meta.board ? `${meta.board.inner_cols}×${meta.board.inner_rows}, ${meta.board.square_mm} mm` : ""})</div>
+    </div>
+    <h3>카메라 행렬 K</h3>${matrixHtml(d.camera_matrix)}
+    <h3>왜곡 계수</h3>
+    <table class="mat"><tr>${dist.map((_, i) => `<td>${distNames[i] || "d" + i}</td>`).join("")}</tr>
+      <tr>${dist.map((v) => `<td>${Number(v).toFixed(5)}</td>`).join("")}</tr></table>
+    <h3>사진별 재투영 오차 (px)</h3>
+    <div class="chart">${errorChart(rep.per_view_errors || {}, thr, removed)}</div>
+    ${rep.removed && rep.removed.length ? `<h3>제거된 사진</h3><table><tr><th>사진</th><th>오차(px)</th><th>기준(px)</th></tr>
+      ${rep.removed.map((r) => `<tr><td>${esc(r.name)}</td><td>${fmt(r.error_px)}</td><td>${fmt(r.threshold_px)}</td></tr>`).join("")}</table>` : ""}
+    <h3>반복 기록</h3>
+    <table><tr><th>반복</th><th>RMS(px)</th><th>장수</th></tr>
+      ${(rep.history || []).map((h) => `<tr><td>${h.iteration}</td><td>${fmt(h.rms, 4)}</td><td>${h.n}</td></tr>`).join("")}</table>
+    <div id="undistBox"></div>
+    <h3>사용한 설정 (저장 당시)</h3>
+    <pre>${esc(JSON.stringify({ profile: meta.profile, camera_settings: meta.camera_settings, board: meta.board }, null, 2))}</pre>
+    <p class="note">파일: ${d.files.map(esc).join(", ")}</p>`;
+  $("#btnActivate").onclick = async () => {
+    if (await act(base + "/activate", null, "사용할 버전으로 지정했습니다")) { loadResults(); showResult(serial, version); }
+  };
+  $("#btnUndist").onclick = () => {
+    $("#undistBox").innerHTML = `<h3>왜곡 보정 미리보기 (현재 카메라 영상)</h3>
+      <img class="undist" src="${base}/undistort.jpg?t=${Date.now()}" alt="왜곡 보정 영상"
+        onerror="this.replaceWith(Object.assign(document.createElement('p'),{className:'note',textContent:'카메라 영상이 없거나 해상도가 달라 미리보기를 만들 수 없습니다.'}))">`;
+  };
+}
+
+// ------------------------------------------------------------------ 설정 보기
+let profileData = null;
+
+// 프로파일 목록과 기준값을 받아 '설정 보기' 탭을 채운다.
+async function loadProfiles() {
+  try {
+    profileData = await api("/api/profiles");
+    const sel = $("#profileSelect");
+    sel.innerHTML = profileData.profiles.map((p) =>
+      `<option value="${esc(p.name)}" ${p.name === profileData.active ? "selected" : ""}>${esc(p.name)}${p.name === profileData.active ? " (사용 중)" : ""}</option>`).join("");
+    showProfile();
+    $("#configView").textContent = JSON.stringify({ board: profileData.board, ...profileData.calibration_config }, null, 2);
+  } catch (e) {
+    toast(e.message);
+  }
+}
+// 선택한 프로파일의 내용을 보여준다.
+function showProfile() {
+  const p = profileData.profiles.find((x) => x.name === $("#profileSelect").value);
+  $("#profileView").textContent = p ? JSON.stringify(p.error ? { error: p.error } :
+    { ...p.profile, "근사 카메라 행렬 (가이드용)": p.approx_K || p.approx_K_error }, null, 2) : "";
+}
+$("#profileSelect").onchange = showProfile;
+$("#btnProfile").onclick = async () => {
+  if (await act("/api/profiles/active", { name: $("#profileSelect").value }, "프로파일을 바꿨습니다")) loadProfiles();
+};
+
+// ------------------------------------------------------------------ 시작
+startStream();
+loadDevices();
+connectWs();
+// 주소의 #탭 (예: #results/<시리얼>/<버전>) 으로 바로 열기
+(() => {
+  const [tab, serial, version] = location.hash.slice(1).split("/").map(decodeURIComponent);
+  const btn = document.querySelector(`.tab[data-tab="${tab}"]`);
+  if (btn) btn.click();
+  if (tab === "results" && serial && version) showResult(serial, version);
+})();

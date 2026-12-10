@@ -1,0 +1,35 @@
+# 캘리브레이션 / 자동 촬영 / 이상치 제거 기준값
+
+capture:
+  target_images: 25          # 목표 촬영 장수
+  min_images: 15             # 이상치 제거 후에도 남아야 하는 최소 장수
+  still_frames: 7            # 정지 판정에 필요한 연속 프레임 수 (약 0.5초 @ 14 fps)
+  still_max_motion_px: 0.5   # 정지 판정: 프레임 간 코너 평균 이동량 상한 (px)
+  min_sharpness: 50.0        # 보드 영역 Laplacian 분산 하한 (선명도)
+
+guide:
+  grid_cols: 3               # 가이드 위치 격자 (가로)
+  grid_rows: 3               # 가이드 위치 격자 (세로)
+  tilt_deg: 30.0             # 기울임 목표 각도 (°)
+  board_fill: 0.4            # 목표 보드 크기: 화면 가로 대비 비율
+  min_iou: 0.6               # 가이드와 검출 보드의 겹침(IoU) 하한
+  max_tilt_err_deg: 10.0     # 목표 기울기와의 차이 상한 (°)
+  max_roll_deg: 30.0         # 화면 안 회전 상한 (°), 코너 순서 뒤집힘 방지
+
+detection:
+  preview_scale: 0.3         # 라이브 미리보기 검출 축소 비율 (속도용). 실패하면 2배 해상도로 재시도
+
+outlier:
+  factor: 2.0                # 사진별 오차 > 중앙값 x factor 이면 이상치 후보
+  min_error_px: 0.3          # 단, 이 값 이하의 오차는 이상치로 보지 않는다 (합격 기준과 같게)
+  max_drop_fraction: 0.1     # 한 번에 제거할 수 있는 최대 비율
+  max_iterations: 5          # 최대 반복 횟수
+  converge_px: 0.01          # 전체 RMS 변화가 이보다 작으면 종료
+
+coverage:
+  grid_cols: 8               # 커버리지 계산용 화면 격자
+  grid_rows: 6
+  min_coverage: 0.8          # 합격 기준: 덮인 격자 비율
+
+acceptance:
+  max_rms_px: 0.3            # 합격 기준: 최종 RMS 재투영 오차 (px)
