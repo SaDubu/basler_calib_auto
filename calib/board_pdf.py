@@ -43,10 +43,12 @@ def make_board_pdf(board: BoardSpec, out: str | Path, page_mm: tuple[float, floa
                 y = (ph - (y0 + (r + 1) * sq)) * MM
                 ops.append(f"{x:.3f} {y:.3f} {sq * MM:.3f} {sq * MM:.3f} re")
     ops.append("f")
-    label = (f"Checkerboard {board.inner_cols}x{board.inner_rows} inner corners, "
-             f"square {sq:g} mm - print at 100% (actual size), then measure squares")
-    ops += ["BT", "/F1 8 Tf", f"{x0 * MM:.2f} {(ph - y0 - bh - 6) * MM:.2f} Td",
-            f"({label}) Tj", "ET"]
+    ops += _scale_bar_ops(x0, y0, ph)
+    label = (f"Checkerboard {board.inner_cols}x{board.inner_rows} inner corners ({cols}x{rows} squares), "
+             f"square {sq:g} mm, board {bw:g} x {bh:g} mm")
+    note = "PRINT AT 100% / ACTUAL SIZE (no 'fit to page'). Measure squares after printing and put the value in square_mm."
+    ops += _text_ops(x0, ph - (y0 + bh + 6), 8, label)
+    ops += _text_ops(x0, ph - (y0 + bh + 10), 8, note)
     content = "\n".join(ops).encode("ascii")
     objs = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -70,3 +72,45 @@ def make_board_pdf(board: BoardSpec, out: str | Path, page_mm: tuple[float, floa
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(bytes(buf))
     return out
+
+
+def _text_ops(x_mm: float, y_mm: float, size: float, text: str) -> list[str]:
+    """PDF 페이지 좌표(mm, 왼쪽 아래 원점)에 Helvetica 글자를 쓰는 PDF 명령들을 만든다.
+
+    인자:
+        x_mm, y_mm: 글자 기준선 시작 위치 (mm, PDF 좌표계: 아래에서 위로).
+        size: 글자 크기 (pt).
+        text: ASCII 문자열 (괄호/역슬래시는 자동 이스케이프).
+
+    반환:
+        PDF 콘텐츠 스트림에 넣을 명령 문자열 목록.
+    """
+    t = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    return ["BT", f"/F1 {size:g} Tf", f"{x_mm * MM:.2f} {y_mm * MM:.2f} Td", f"({t}) Tj", "ET"]
+
+
+def _scale_bar_ops(x0: float, y0: float, ph: float, length_mm: int = 100) -> list[str]:
+    """보드 위쪽 여백에 인쇄 배율 확인용 눈금자(기본 100 mm, 1 mm/5 mm/10 mm 눈금)를 그린다.
+
+    인쇄 후 이 눈금자를 자로 재서 정확히 100 mm 이면 100% 로 인쇄된 것이다.
+
+    인자:
+        x0, y0: 보드 왼쪽 위 모서리 (mm, 용지 왼쪽 위 기준).
+        ph: 용지 높이 (mm).
+        length_mm: 눈금자 길이 (mm).
+
+    반환:
+        PDF 콘텐츠 스트림에 넣을 명령 문자열 목록.
+    """
+    base = y0 - 6.0                      # 눈금자 기준선 (보드 위 6 mm, 용지 위 기준)
+    yb = (ph - base) * MM                # PDF 좌표 (pt)
+    ops = ["0 G", "0.25 w", f"{x0 * MM:.3f} {yb:.3f} m {(x0 + length_mm) * MM:.3f} {yb:.3f} l S"]
+    for i in range(length_mm + 1):
+        h = 4.0 if i % 10 == 0 else 2.5 if i % 5 == 0 else 1.5
+        x = (x0 + i) * MM
+        ops.append(f"{x:.3f} {yb:.3f} m {x:.3f} {yb + h * MM:.3f} l S")
+    for i in range(0, length_mm + 1, 10):
+        ops += _text_ops(x0 + i - (0.8 if i < 10 else 1.6 if i < 100 else 2.4), ph - base + 5.0, 6, str(i))
+    ops += _text_ops(x0 + length_mm + 3, ph - base, 7,
+                     f"<- this ruler must measure exactly {length_mm} mm (scale check)")
+    return ops
