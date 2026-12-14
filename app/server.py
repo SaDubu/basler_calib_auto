@@ -39,6 +39,11 @@ class DeviceBody(BaseModel):
     device_id: str  # 장치 ID (예: placeholder:TEMP-0001)
 
 
+class StartBody(BaseModel):
+    """요청 본문: {distance_mm} (가이드 촬영 시작). 거리를 비우면 설정 파일 값을 쓴다."""
+    distance_mm: float | None = None  # 카메라~보드 작업 거리 (mm)
+
+
 def _call(fn, *a, **kw):
     """서비스 오류를 HTTP 오류로 바꾼다.
 
@@ -104,11 +109,27 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         """웹 화면(web/index.html).
 
         반환:
-            JSON 응답 (CalibService 메서드의 반환값).
+            index.html 파일 응답.
         """
         return FileResponse(WEB_DIR / "index.html")
 
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+    @app.middleware("http")
+    async def no_cache_web(request: Request, call_next):
+        """화면 파일(/, /static/*)은 브라우저가 옛 버전을 쓰지 않도록 매번 새로 확인하게 한다.
+
+        인자:
+            request: 들어온 요청.
+            call_next: 다음 처리 함수.
+
+        반환:
+            Cache-Control: no-cache 를 붙인 응답 (화면 파일일 때만).
+        """
+        resp = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
     # ------------------------------------------------------------------ 카메라
     @app.get("/api/camera/devices")
@@ -213,13 +234,28 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         return svc.status()
 
     @app.post("/api/session/start")
-    def session_start():
-        """가이드 촬영 세션을 시작한다.
+    def session_start(body: StartBody | None = None):
+        """가이드 촬영 세션을 시작한다. 본문에 distance_mm 가 있으면 그 거리에 맞게 가이드 크기를 정한다.
+
+        인자:
+            body: {distance_mm} (선택). 없으면 calibration.yaml 의 작업 거리.
 
         반환:
             JSON 응답 (CalibService 메서드의 반환값).
         """
-        return _call(svc.start_session)
+        return _call(svc.start_session, body.distance_mm if body else None)
+
+    @app.post("/api/session/distance")
+    def session_distance(body: StartBody):
+        """촬영 중에 가이드 작업 거리를 바꾼다 (가이드 크기가 바로 바뀜).
+
+        인자:
+            body: {distance_mm}. 비우면 설정 파일 값.
+
+        반환:
+            JSON 응답 (CalibService 메서드의 반환값).
+        """
+        return _call(svc.set_guide_distance, body.distance_mm)
 
     @app.post("/api/session/stop")
     def session_stop():
@@ -407,6 +443,47 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         """
         jpg = _call(svc.undistort_preview, serial, version, max(200, min(w, 2600)))
         return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/results/{serial}/{version}/undistort.mjpg")
+    async def result_undistort_stream(request: Request, serial: str, version: str,
+                                      w: int = 1100, max_frames: int = 0):
+        """현재 카메라 영상을 이 결과로 왜곡 보정한 실시간 MJPEG 영상.
+
+        인자:
+            request: 요청 (연결이 끊겼는지 확인용).
+            serial: 카메라 시리얼 (결과 폴더 이름).
+            version: 결과 버전 폴더 이름.
+            w: 영상 가로 크기 (px).
+            max_frames: 보낼 최대 프레임 수 (0 = 무제한, 테스트용).
+
+        반환:
+            multipart/x-mixed-replace 스트림.
+
+        예외:
+            400: 결과가 없거나 해상도가 다를 때 (첫 프레임 전에 확인).
+        """
+        w = max(200, min(w, 2600))
+        _call(svc.result_path, serial, version)
+
+        async def gen():
+            """새 프레임마다 왜곡 보정한 JPEG 를 multipart 조각으로 내보낸다 (브라우저가 끊으면 종료)."""
+            last, sent = -1, 0
+            while not await request.is_disconnected():
+                try:
+                    fid, jpg = await asyncio.to_thread(svc.undistort_live, serial, version, last, w)
+                except Exception as e:  # 해상도 불일치 등: 스트림을 끝낸다
+                    log.warning("왜곡 보정 영상 중단: %s", e)
+                    break
+                if jpg is None:
+                    continue
+                last = fid
+                yield (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\n"
+                       f"Content-Length: {len(jpg)}\r\n\r\n").encode() + jpg + b"\r\n"
+                sent += 1
+                if max_frames and sent >= max_frames:
+                    break
+        return StreamingResponse(gen(), media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
+                                 headers={"Cache-Control": "no-store"})
 
     return app
 

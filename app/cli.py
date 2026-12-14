@@ -173,7 +173,7 @@ def cmd_guided(args):
     """[guided] 가이드 화면(OpenCV 창)으로 자동 촬영 → 캘리브레이션 → 결과 저장까지 진행한다. --fake 면 가상의 손으로 시뮬레이션.
 
     인자:
-        args: argparse 로 해석한 명령줄 인자 (--profile, --board, --fake, --out 등).
+        args: argparse 로 해석한 명령줄 인자 (--profile, --board, --fake, --distance, --out 등).
     """
     from app.guided import run_guided
     from calib.capture_policy import GuidedSession
@@ -181,6 +181,8 @@ def cmd_guided(args):
     board = load_board(args.board)
     cfg = load_calibration_config()
     out = Path(args.out) if args.out else new_session_dir("captures")
+    if args.distance is not None:
+        cfg.setdefault("guide", {})["working_distance_mm"] = float(args.distance)
     session = GuidedSession(prof, board, cfg, out)
     if args.fake:
         from calib.simulate import SimulatedHand
@@ -331,6 +333,8 @@ def main(argv=None):
         s.set_defaults(fn=fn)
     s = sub.add_parser("guided")
     s.add_argument("--fake", action="store_true", help="카메라 없이 가상의 손으로 시뮬레이션")
+    s.add_argument("--distance", type=float, metavar="MM",
+                   help="카메라~보드 작업 거리 (mm). 이 거리에 맞게 가이드 크기를 정한다 (기본: calibration.yaml)")
     s.add_argument("--out")
     s.set_defaults(fn=cmd_guided)
     s = sub.add_parser("synth")

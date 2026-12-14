@@ -3,15 +3,16 @@
 capture:
   target_images: 25          # 목표 촬영 장수
   min_images: 15             # 이상치 제거 후에도 남아야 하는 최소 장수
-  still_frames: 7            # 정지 판정에 필요한 연속 프레임 수 (약 0.5초 @ 14 fps)
-  still_max_motion_px: 0.5   # 정지 판정: 프레임 간 코너 평균 이동량 상한 (px)
-  min_sharpness: 50.0        # 보드 영역 Laplacian 분산 하한 (선명도)
+  still_frames: 4            # 정지 판정에 필요한 연속 프레임 수 (약 0.3초 @ 10 fps)
+  still_max_motion_px: 4.0   # 정지 판정: 프레임 간 코너 평균 이동량 상한 (원본 해상도 px). 손으로 들면 1m 에서 2~5px 흔들림
+  min_sharpness: 25.0        # 보드 영역 Laplacian 분산 하한 (선명도). 영상이 어두우면 값이 작게 나오므로 조명/조리개 확인
 
 guide:
   grid_cols: 3               # 가이드 위치 격자 (가로)
   grid_rows: 3               # 가이드 위치 격자 (세로)
   tilt_deg: 30.0             # 기울임 목표 각도 (°)
-  board_fill: 0.4            # 목표 보드 크기: 화면 가로 대비 비율
+  board_fill: 0.4            # 목표 보드 크기: 화면 가로 대비 비율 (working_distance_mm 가 null 일 때만 사용)
+  working_distance_mm: 1000  # 카메라~보드 작업 거리 (mm). 실제로 보드를 드는 거리에 맞춘다. null 이면 board_fill 사용
   min_iou: 0.6               # 가이드와 검출 보드의 겹침(IoU) 하한
   max_tilt_err_deg: 10.0     # 목표 기울기와의 차이 상한 (°)
   max_roll_deg: 30.0         # 화면 안 회전 상한 (°), 코너 순서 뒤집힘 방지

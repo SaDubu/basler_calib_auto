@@ -103,7 +103,22 @@ $("#btnDisconnect").onclick = async () => {
 };
 
 // ------------------------------------------------------------------ 세션 버튼
-$("#btnStart").onclick = () => act("/api/session/start");
+// 촬영 시작: 입력한 거리(cm)를 mm 로 바꿔 보내면 그 거리에 맞는 크기로 가이드가 만들어진다. 비우면 설정 파일 값.
+// 거리 입력을 바꾸면 촬영 중인 세션의 가이드 크기를 바로 바꾼다 (촬영 전이면 시작할 때 적용).
+let distTimer = null;
+let sessionState = "idle";
+$("#distInput").addEventListener("input", () => {
+  clearTimeout(distTimer);
+  distTimer = setTimeout(async () => {
+    const cm = parseFloat($("#distInput").value);
+    if (!Number.isFinite(cm) || sessionState !== "capturing") return;
+    await act("/api/session/distance", { distance_mm: cm * 10 }, `가이드를 ${cm}cm 기준으로 바꿨습니다`);
+  }, 500);
+});
+$("#btnStart").onclick = () => {
+  const cm = parseFloat($("#distInput").value);
+  act("/api/session/start", Number.isFinite(cm) ? { distance_mm: cm * 10 } : null);
+};
 $("#btnStop").onclick = () => act("/api/session/stop");
 $("#btnSkip").onclick = () => act("/api/session/skip");
 $("#btnCapture").onclick = () => act("/api/session/capture", null, "촬영했습니다");
@@ -121,6 +136,11 @@ let lastSavedKey = null;
 // WebSocket 으로 받은 상태로 화면 오른쪽(카메라 칩, 버튼 활성화, 진행률, 판정 칩, 안내)을 갱신한다.
 //   s: /ws/status 가 보낸 상태 {camera, state, session, frame, last_calibration, banner}
 function renderStatus(s) {
+  // 거리 입력칸: 비어 있으면 진행 중 세션 값 → 설정 파일 기본값 순서로 채운다 (사용자가 입력한 값은 덮어쓰지 않음)
+  const dist = $("#distInput");
+  const dmm = (s.session && s.session.distance_mm) || s.default_distance_mm;
+  if (dist && !dist.value && dmm && document.activeElement !== dist) dist.value = Math.round(dmm / 10);
+  sessionState = s.state;
   const cam = s.camera;
   const chip = $("#camChip");
   if (cam.connected) {
@@ -369,8 +389,10 @@ async function showResult(serial, version) {
     if (await act(base + "/activate", null, "사용할 버전으로 지정했습니다")) { loadResults(); showResult(serial, version); }
   };
   $("#btnUndist").onclick = () => {
-    $("#undistBox").innerHTML = `<h3>왜곡 보정 미리보기 (현재 카메라 영상)</h3>
-      <img class="undist" src="${base}/undistort.jpg?t=${Date.now()}" alt="왜곡 보정 영상"
+    // 실시간 왜곡 보정 영상 (MJPEG). 다시 누르면 닫는다.
+    if ($("#undistBox").innerHTML) { $("#undistBox").innerHTML = ""; return; }
+    $("#undistBox").innerHTML = `<h3>왜곡 보정 미리보기 (실시간 카메라 영상, 버튼을 다시 누르면 닫힘)</h3>
+      <img class="undist" src="${base}/undistort.mjpg?t=${Date.now()}" alt="왜곡 보정 영상"
         onerror="this.replaceWith(Object.assign(document.createElement('p'),{className:'note',textContent:'카메라 영상이 없거나 해상도가 달라 미리보기를 만들 수 없습니다.'}))">`;
   };
 }
