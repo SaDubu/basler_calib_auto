@@ -3,3 +3,8 @@ __pycache__/
 data/
 *.pyc
 .pytest_cache/
+
+# 서버 배포용 파일 (지금은 저장소에 포함하지 않음, 로컬에만 보관)
+Dockerfile
+docker-compose.yml
+.dockerignore

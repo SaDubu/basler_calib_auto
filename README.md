@@ -26,7 +26,6 @@ app/cli.py       명령줄 도구
 app/server.py    웹 서버 (FastAPI): API 경로
 app/service.py   웹 서버의 중심: 카메라 단독 점유, 프레임 처리 스레드, 세션/결과 관리
 web/             웹 화면 (HTML/CSS/JS, 빌드 도구 없음)
-Dockerfile, docker-compose.yml   서버 배포용
 tests/           합성 이미지 테스트 (카메라 불필요)
 data/            캡처 이미지, 결과 (git 제외)
 ```
@@ -68,7 +67,7 @@ set PYLON_CAMEMU=1
 - 목표 장수(25장)에 도달하면 자동으로 캘리브레이션 + 이상치 제거. 빼면 비는 영역이 생기면 그 목표를 빨간색으로 표시해 재촬영
 - 키: S 건너뛰기, SPACE 강제 촬영, C 지금 캘리브레이션, Q 종료
 - 기준값은 `config/calibration.yaml` 의 `guide`, `capture` 에서 조정
-- 판정 로직은 `calib/capture_policy.py` (UI 와 분리, 웹 UI 에서도 재사용 예정)
+- 판정 로직은 `calib/capture_policy.py` (UI 와 분리, 웹 화면도 같은 로직 사용)
 
 ## 웹 화면 (`serve`)
 
@@ -87,17 +86,6 @@ set PYLON_CAMEMU=1
 - 서버 설정은 `config/app.yaml` 의 `server` (host, port, 영상 크기, JPEG 품질, 자동 연결).
 - 주요 API: `GET /api/camera/devices`, `POST /api/camera/connect`, `GET /api/stream.mjpg`, `POST /api/session/start|stop|skip|capture`, `POST /api/calibrate`, `WS /ws/status`, `GET /api/results`, `GET /api/results/{시리얼}/{버전}`. 전체 목록은 `http://localhost:8000/docs`.
 
-## 서버 배포 (Docker, Linux 서버)
-
-```sh
-docker compose up -d --build      # 기본은 임시 카메라만 (BCA_ARGS=--fake)
-```
-
-- GigE 카메라 검색을 위해 `network_mode: host` 로 실행한다 (Linux). 서버가 카메라와 같은 네트워크(L2)에 있어야 한다.
-- `config/` 와 `data/` 는 호스트 폴더를 연결한다 (설정은 호스트에서 수정, 결과는 컨테이너를 지워도 남음).
-- 실제 카메라를 쓸 때는 `docker-compose.yml` 의 `BCA_ARGS` 를 `""` 로 바꾼다.
-- 현재 인증 기능은 없다. 사내망에서만 쓰거나, 외부에 열 때는 앞단에 로그인(리버스 프록시 등)을 둔다.
-
 ## 결과
 
 - `data/results/<카메라 시리얼>/<날짜_시간>/` 에 버전별로 저장 (덮어쓰지 않음)
@@ -106,7 +94,4 @@ docker compose up -d --build      # 기본은 임시 카메라만 (BCA_ARGS=--fa
   - `manifest.json` : 파일 해시. 결과 파일을 손으로 고치면 불러올 때 오류
 - 재투영 오차가 큰 사진은 자동으로 빼고 다시 계산하며, 뺀 사진은 원본 폴더의 `rejected/` 로 옮긴다.
 
-## 아직 안 된 것 (다음 단계)
-
-- Docker 이미지 실제 빌드/서버 시험
-- 웹 접속 인증 (필요 시)
+웹 화면에는 로그인 기능이 없으므로, 모르는 사람이 있는 네트워크에서는 `serve --host 127.0.0.1` 로 이 PC 에서만 접속하게 한다.
