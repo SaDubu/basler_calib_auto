@@ -17,6 +17,12 @@ def cfg_dir(tmp_path):
     """설정 폴더 복사본 (프로파일 선택 테스트가 원본 app.yaml 을 바꾸지 않게)."""
     d = tmp_path / "config"
     shutil.copytree(CONFIG_DIR, d)
+    # 원본 app.yaml 은 임시 카메라가 비어 있으므로, 테스트용 임시 카메라 3대를 넣는다
+    app_yaml = d / "app.yaml"
+    text = app_yaml.read_text(encoding="utf-8").replace("placeholder_cameras: []", "placeholder_cameras:\n" + "".join(
+        f'  - {{name: "임시 카메라 {i}", model: acA2500-14gm, serial: "TEMP-000{i}", profile: aca2500-14gm}}\n'
+        for i in (1, 2, 3)))
+    app_yaml.write_text(text, encoding="utf-8")
     return d
 
 
@@ -109,6 +115,9 @@ def test_full_guided_session_to_result(client):
     z = client.get(f"/api/results/{ser}/{ver}/download.zip")
     assert z.status_code == 200 and z.content[:2] == b"PK"
     assert client.get(f"/api/results/{ser}/{ver}/undistort.jpg").content[:2] == b"\xff\xd8"
+    live = client.get(f"/api/results/{ser}/{ver}/undistort.mjpg?max_frames=3")
+    assert live.status_code == 200 and live.content.count(b"\xff\xd8") >= 3   # 실시간 왜곡 보정 영상
+    assert client.get(f"/api/results/{ser}/nope/undistort.mjpg").status_code in (400, 404)
     assert client.post(f"/api/results/{ser}/{ver}/activate").status_code == 200
     assert client.get("/api/results").json()[0]["active"]
     assert client.get("/api/results/../etc").status_code == 404
@@ -158,3 +167,37 @@ def test_index_page(client):
     r = client.get("/")
     assert r.status_code == 200 and "카메라 캘리브레이션" in r.text
     assert client.get("/static/app.js").status_code == 200
+
+
+def test_session_start_with_distance(client):
+    """촬영 시작 때 거리(mm)를 넘기면 세션에 반영되고, 범위 밖이면 거절한다."""
+    dev = client.get("/api/camera/devices").json()["devices"][0]["id"]
+    assert client.post("/api/camera/connect", json={"device_id": dev}).status_code == 200
+    assert client.post("/api/session/start", json={"distance_mm": 5}).status_code == 400
+    s = client.post("/api/session/start", json={"distance_mm": 1000}).json()
+    assert s["session"]["distance_mm"] == 1000
+    client.post("/api/session/stop")
+
+
+def test_change_distance_during_session(client):
+    """촬영 중에 거리를 바꾸면 현재 목표 윤곽 크기가 바로 바뀐다."""
+    import numpy as np
+    dev = client.get("/api/camera/devices").json()["devices"][0]["id"]
+    client.post("/api/camera/connect", json={"device_id": dev})
+    client.post("/api/session/start", json={"distance_mm": 1500})
+    w = lambda: float(np.ptp(client.svc.session.current.outline[:, 0]))
+    w_far = w()
+    r = client.post("/api/session/distance", json={"distance_mm": 700})
+    assert r.status_code == 200 and r.json()["session"]["distance_mm"] == 700
+    assert w() > w_far * 1.5
+    client.post("/api/session/stop")
+    assert client.post("/api/session/distance", json={"distance_mm": 700}).status_code == 400
+
+
+def test_practice_camera_when_no_placeholders(tmp_path):
+    """임시 카메라 목록이 비어 있고 pylon 검색을 끄면 기본 연습용 카메라 하나가 나온다."""
+    from core import discover_cameras
+    d = tmp_path / "config"
+    shutil.copytree(CONFIG_DIR, d)
+    devs = discover_cameras(include_pylon=False, config_dir=d)["devices"]
+    assert [x["id"] for x in devs] == ["placeholder:FAKE-0001"]

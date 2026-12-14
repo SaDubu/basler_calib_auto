@@ -124,3 +124,19 @@ def test_move_cue_points_to_target(small, tmp_path):
     assert st.hints[0].startswith("→")
     for a, b in st.cues.corner_pairs:      # 코너 화살표가 모두 오른쪽을 향함
         assert b[0] > a[0]
+
+
+def test_guide_size_follows_working_distance():
+    """작업 거리를 주면 정면 가이드가 그 거리에 놓이고, 가까울수록 가이드가 커진다."""
+    prof, board = load_profile(), load_board()
+    K = prof.approx_camera_matrix()
+
+    def front_width(d):
+        """중앙 정면 목표의 화면상 가로 폭 (px) 과 거리 (mm)."""
+        t = generate_targets(board, K, prof.image_size, distance_mm=d)[4]
+        return float(np.ptp(t.outline[:, 0])), float(np.linalg.norm(t.tvec))
+
+    w_near, _ = front_width(800)
+    w_far, z_far = front_width(1500)
+    assert w_near > w_far * 1.5
+    assert abs(z_far - 1500) < 100

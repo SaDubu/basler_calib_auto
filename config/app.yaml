@@ -13,11 +13,10 @@ server:
   jpeg_quality: 80              # 웹 화면 영상 JPEG 품질 (1~100)
   auto_connect: true            # 서버 시작 시 목록의 첫 카메라에 자동 연결
 
-# 임시 카메라 목록 (실제 카메라 연결 전까지 '카메라 선택 -> 연결' 화면 시험용)
-# 여기 있는 항목을 고르면 합성 영상(FakeCamera)으로 열린다. 실제 카메라가 준비되면 지우면 된다.
+# 임시(가상) 카메라 목록. 비워 두면 카메라 목록에는 실제 카메라만 나온다.
+# 항목을 넣으면 그 항목을 고를 때 합성 영상(FakeCamera)으로 열린다 (카메라 없이 화면 연습용).
+# serve --fake 로 실행했는데 목록이 비어 있으면 '연습용 가상 카메라' 하나가 자동으로 나온다.
 #   serial : 결과 폴더 이름(data/results/<serial>/)에도 쓰인다
 #   profile: config/cameras/ 의 프로파일 이름 (없으면 model 로 찾고, 그래도 없으면 active_camera)
-placeholder_cameras:
-  - {name: "임시 카메라 1 (라인 A)", model: acA2500-14gm, serial: "TEMP-0001", ip: 192.168.10.11, profile: aca2500-14gm}
-  - {name: "임시 카메라 2 (라인 B)", model: acA2500-14gm, serial: "TEMP-0002", ip: 192.168.10.12, profile: aca2500-14gm}
-  - {name: "임시 카메라 3 (검사대)", model: acA2500-14gm, serial: "TEMP-0003", ip: 192.168.10.13, profile: aca2500-14gm}
+#   예) - {name: "연습용 카메라", model: acA2500-14gm, serial: "TEMP-0001", profile: aca2500-14gm}
+placeholder_cameras: []

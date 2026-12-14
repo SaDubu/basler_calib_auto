@@ -1,8 +1,8 @@
 """카메라 검색 / 선택한 카메라 열기.
 
-목록 = pylon 으로 찾은 실제 카메라 + config/app.yaml 의 placeholder_cameras (임시 항목).
-임시 항목은 실제 카메라를 연결하기 전까지 '선택 -> 연결' 흐름을 시험하기 위한 것으로,
-고르면 FakeCamera(합성 영상)로 열린다. 실제 카메라가 준비되면 app.yaml 에서 지우면 된다.
+목록 = pylon 으로 찾은 실제 카메라 + config/app.yaml 의 placeholder_cameras (임시 항목, 기본은 비어 있음).
+임시 항목은 카메라 없이 '선택 -> 연결' 흐름을 시험하기 위한 것으로, 고르면 FakeCamera(합성 영상)로 열린다.
+pylon 검색을 끈 연습 모드(--fake)에서 임시 항목이 없으면 기본 연습용 카메라(FAKE-0001) 하나를 보여준다.
 
     devs = discover_cameras()                    # [{id, source, model, serial, ip, profile, name}]
     cam, prof = open_device(devs[0])             # 열리지 않은 카메라 객체 + 적용할 프로파일
@@ -24,6 +24,9 @@ log = logging.getLogger(__name__)
 
 SOURCE_PYLON = "pylon"
 SOURCE_PLACEHOLDER = "placeholder"
+
+# --fake 로 실행했는데 app.yaml 에 임시 카메라가 없을 때 보여줄 기본 연습용 카메라
+PRACTICE_CAMERA = {"name": "연습용 가상 카메라", "serial": "FAKE-0001"}
 
 
 def _device_id(source: str, serial: str) -> str:
@@ -110,6 +113,13 @@ def discover_cameras(include_placeholders: bool = True, include_pylon: bool = Tr
         log.warning("pylon 카메라 검색 실패: %s", e)
     if include_placeholders:
         devices += placeholder_devices(config_dir)
+        if not include_pylon and not devices:
+            # 카메라 없이 연습하는 모드인데 임시 목록이 비어 있으면 기본 연습용 카메라 하나를 보여준다
+            devices.append({
+                "id": _device_id(SOURCE_PLACEHOLDER, PRACTICE_CAMERA["serial"]),
+                "source": SOURCE_PLACEHOLDER, "model": None, "serial": PRACTICE_CAMERA["serial"],
+                "ip": None, "name": PRACTICE_CAMERA["name"], "profile": None, "placeholder": True,
+            })
     return {"devices": devices, "pylon_error": err}
 
 

@@ -129,8 +129,11 @@ def _rot(yaw_deg: float, pitch_deg: float) -> np.ndarray:
 
 def make_target_pose(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int],
                      center_uv: tuple[float, float], yaw_deg: float, pitch_deg: float,
-                     board_fill: float, margin_px: float = 20) -> tuple[np.ndarray, np.ndarray]:
+                     board_fill: float, margin_px: float = 20,
+                     distance_mm: float | None = None) -> tuple[np.ndarray, np.ndarray]:
     """화면 위치 center_uv 에 보드 중심이 오고 보드 폭이 화면의 board_fill 정도인 포즈.
+
+    distance_mm 를 주면 board_fill 대신 "카메라~보드 거리"로 크기를 정한다 (실제 작업 거리에 맞출 때).
 
     화면 밖으로 나가면 보드를 화면 중앙 쪽으로 옮기고, 그래도 안 되면 조금 멀리 둔다.
 
@@ -143,6 +146,7 @@ def make_target_pose(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
         pitch_deg: 상하 기울기 (°). + 면 아래쪽 모서리가 카메라에서 멀어짐.
         board_fill: 목표 보드 폭 / 화면 폭 비율 (예: 0.4).
         margin_px: 보드 바깥 칸과 화면 가장자리 사이 최소 여백 (px).
+        distance_mm: 카메라에서 보드 중심까지 목표 거리 (mm). None 이면 board_fill 로 계산.
 
     반환:
         (rvec, tvec).
@@ -155,7 +159,7 @@ def make_target_pose(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
     full = board_full_3d(board)
     c3 = board_outline_3d(board).mean(axis=0)
     bw = float(full[1, 0] - full[0, 0])
-    z = K[0, 0] * bw / (board_fill * w)
+    z = float(distance_mm) if distance_mm else K[0, 0] * bw / (board_fill * w)
     u, v = center_uv
     for _ in range(60):
         c_cam = np.array([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])
@@ -174,7 +178,8 @@ def make_target_pose(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
 
 def generate_targets(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int],
                      grid: tuple[int, int] = (3, 3), tilt_deg: float = 30.0,
-                     board_fill: float = 0.4, edge: float = 0.2) -> list[GuideTarget]:
+                     board_fill: float = 0.4, edge: float = 0.2,
+                     distance_mm: float | None = None) -> list[GuideTarget]:
     """목표 목록. 순서: 정면 9개 -> 기울임 포즈 (위치를 섞어서 골고루).
 
     인자:
@@ -185,6 +190,7 @@ def generate_targets(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
         tilt_deg: 기울임 목표 각도 (°).
         board_fill: 목표 보드 폭 / 화면 폭 비율 (예: 0.4).
         edge: 가장자리 위치를 화면 끝에서 얼마나 안쪽에 둘지 (화면 비율).
+        distance_mm: 카메라~보드 목표 거리 (mm). 주면 board_fill 대신 이 거리로 가이드 크기를 정한다.
 
     반환:
         GuideTarget 목록 (기본 3x3x5 = 45개).
@@ -207,7 +213,8 @@ def generate_targets(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
         order += [(p, pose) for p in rot]
     for i, ((c, r), (name, sy, sp)) in enumerate(order):
         rvec, tvec = make_target_pose(board, K, image_size, (xs[c], ys[r]),
-                                      sy * tilt_deg, sp * tilt_deg, board_fill)
+                                      sy * tilt_deg, sp * tilt_deg, board_fill,
+                                      distance_mm=distance_mm)
         outline, _ = cv2.projectPoints(obj, rvec, tvec, K, np.zeros(5))
         yaw, pitch = yaw_pitch_from_normal(normal_from_rvec(rvec))
         targets.append(GuideTarget(id=i, pos=(c, r), pose=name, rvec=rvec, tvec=tvec,

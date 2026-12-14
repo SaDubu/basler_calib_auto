@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_GUIDE_CFG = {
     "grid_cols": 3, "grid_rows": 3, "tilt_deg": 30.0, "board_fill": 0.4,
+    "working_distance_mm": None,
     "min_iou": 0.6, "max_tilt_err_deg": 10.0, "max_roll_deg": 30.0,
 }
 
@@ -142,7 +143,8 @@ class GuidedSession:
         self.targets = generate_targets(  # 가이드 목표 목록 (GuideTarget 45개)
             board, self.K, self.image_size,
             grid=(self.gcfg["grid_cols"], self.gcfg["grid_rows"]),
-            tilt_deg=self.gcfg["tilt_deg"], board_fill=self.gcfg["board_fill"])
+            tilt_deg=self.gcfg["tilt_deg"], board_fill=self.gcfg["board_fill"],
+            distance_mm=self.gcfg.get("working_distance_mm"))
         cap = calib_cfg["capture"]
         self.still_frames = int(cap["still_frames"])  # 정지 판정에 필요한 연속 프레임 수
         self.still_px = float(cap["still_max_motion_px"])  # 정지 판정 코너 이동량 상한 (px)
@@ -166,6 +168,26 @@ class GuidedSession:
         pending = [t for t in self.targets if t.recapture and not t.done]
         pending += [t for t in self.targets if not t.done and not t.skipped and not t.recapture]
         self.current = pending[0] if pending else None
+        self._hist.clear()
+
+    def set_distance(self, distance_mm: float | None) -> None:
+        """가이드 작업 거리를 바꾸고 목표 윤곽을 다시 만든다. 이미 찍은/건너뛴 목표 상태는 그대로 둔다.
+
+        인자:
+            distance_mm: 카메라~보드 작업 거리 (mm). None 이면 board_fill 기준으로 돌아간다.
+        """
+        self.gcfg["working_distance_mm"] = distance_mm
+        new = generate_targets(
+            self.board, self.K, self.image_size,
+            grid=(self.gcfg["grid_cols"], self.gcfg["grid_rows"]),
+            tilt_deg=self.gcfg["tilt_deg"], board_fill=self.gcfg["board_fill"],
+            distance_mm=distance_mm)
+        for old, t in zip(self.targets, new):
+            t.done, t.skipped, t.recapture = old.done, old.skipped, old.recapture
+            t.image_name, t.meta = old.image_name, old.meta
+        cur_id = None if self.current is None else self.current.id
+        self.targets = new
+        self.current = next((t for t in new if t.id == cur_id), None)
         self._hist.clear()
 
     def skip(self) -> None:

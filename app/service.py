@@ -104,6 +104,7 @@ class CalibService:
         self._stop = threading.Event()  # 처리 스레드 종료 신호
 
         self.session: GuidedSession | None = None  # 현재(또는 마지막) 가이드 세션
+        self.session_distance_mm: float | None = None  # 현재 세션의 가이드 작업 거리 (mm, None 이면 board_fill 사용)
         self.session_state = SESSION_IDLE  # 세션 단계: idle / capturing / calibrating / done / stopped
         self.session_started: str | None = None  # 세션 시작 시각 (ISO 문자열)
         self.last_state: FrameState | None = None  # 마지막 프레임 판정 결과 (FrameState)
@@ -474,17 +475,21 @@ class CalibService:
             return self._raw
 
     # ================================================================== 세션
-    def start_session(self) -> dict:
+    def start_session(self, distance_mm: float | None = None) -> dict:
         """새 촬영 폴더를 만들고 GuidedSession 을 시작한다. 임시(가짜) 카메라면 가상의 손을 붙여 자동으로 따라가게 한다.
+
+        인자:
+            distance_mm: 카메라~보드 작업 거리 (mm). 주면 이 거리에 맞게 가이드(주황 윤곽) 크기를 정한다.
+                None 이면 calibration.yaml 의 guide.working_distance_mm (그것도 없으면 board_fill) 을 쓴다.
 
         반환:
             status() 결과.
 
         예외:
-            ServiceError: 카메라 미연결 또는 이미 촬영 중.
+            ServiceError: 카메라 미연결, 이미 촬영 중, 또는 거리가 허용 범위(100~20000 mm) 밖.
 
         사용 예:
-            svc.start_session()
+            svc.start_session(distance_mm=1000)
             while svc.status()['state'] != 'done': time.sleep(1)
         """
         with self._lock:
@@ -498,7 +503,14 @@ class CalibService:
             while out.exists():
                 n += 1
                 out = self.data_root / "captures" / f"{ts}_{n}"
-            self.session = GuidedSession(self.profile, self.board, self.calib_cfg, out)
+            cfg = copy.deepcopy(self.calib_cfg)
+            if distance_mm is not None:
+                distance_mm = float(distance_mm)
+                if not 100.0 <= distance_mm <= 20000.0:
+                    raise ServiceError(f"작업 거리는 100~20000 mm 사이로 입력하세요: {distance_mm:g}")
+                cfg.setdefault("guide", {})["working_distance_mm"] = distance_mm
+            self.session = GuidedSession(self.profile, self.board, cfg, out)
+            self.session_distance_mm = cfg.get("guide", {}).get("working_distance_mm")
             if isinstance(self.cam, FakeCamera):
                 from calib.simulate import SimulatedHand
                 self._fake_hand = SimulatedHand(self.session, seed=None, speed=self.fake_speed)
@@ -541,6 +553,31 @@ class CalibService:
         if self.session is None or self.session_state != SESSION_CAPTURING:
             raise ServiceError("진행 중인 촬영 세션이 없습니다.")
         return self.session
+
+    def set_guide_distance(self, distance_mm: float | None) -> dict:
+        """촬영 중인 세션의 가이드 작업 거리를 바꾼다. 가이드(주황 윤곽)가 바로 새 크기로 다시 그려진다.
+
+        인자:
+            distance_mm: 카메라~보드 작업 거리 (mm, 100~20000). None 이면 설정 파일 값.
+
+        반환:
+            status() 결과.
+
+        예외:
+            ServiceError: 촬영 중이 아니거나 거리가 범위 밖일 때.
+        """
+        if distance_mm is None:
+            distance_mm = self.calib_cfg.get("guide", {}).get("working_distance_mm")
+        if distance_mm is not None:
+            distance_mm = float(distance_mm)
+            if not 100.0 <= distance_mm <= 20000.0:
+                raise ServiceError(f"작업 거리는 100~20000 mm 사이로 입력하세요: {distance_mm:g}")
+        with self._lock:
+            self._require_capturing().set_distance(distance_mm)
+            self.session_distance_mm = distance_mm
+            self.last_state = None
+        log.info("가이드 작업 거리 변경: %s mm", distance_mm)
+        return self.status()
 
     def skip(self) -> dict:
         """현재 목표를 건너뛴다.
@@ -705,6 +742,7 @@ class CalibService:
                 "frame": None,
                 "last_calibration": self.last_calibration,
                 "banner": self.banner[0] if self.banner and time.monotonic() < self._banner_until else None,
+                "default_distance_mm": self.calib_cfg.get("guide", {}).get("working_distance_mm"),
             }
             if sess is not None:
                 prog = sess.progress()
@@ -717,6 +755,7 @@ class CalibService:
                              self.calib_cfg.get("guide", {}).get("grid_rows", 3)],
                     "targets": prog["targets"],
                     "captures": [c["name"] for c in sess.captures],
+                    "distance_mm": self.session_distance_mm,
                 }
             if st is not None and self.session_state in (SESSION_CAPTURING, SESSION_CALIBRATING):
                 d = st.to_dict()
@@ -904,22 +943,89 @@ class CalibService:
         예외:
             ServiceError: 프레임이 없거나 해상도가 다를 때.
         """
+        with self._frame_cond:
+            frame = self._raw
+        return self._undistort_jpeg(serial, version, frame, width)
+
+    def _undistort_maps(self, serial: str, version: str, frame_shape: tuple[int, int],
+                        width: int) -> tuple[np.ndarray, np.ndarray, float]:
+        """결과(K, 왜곡 계수)로 축소 해상도용 왜곡 보정 맵을 만든다. 같은 결과·크기면 다시 계산하지 않는다.
+
+        인자:
+            serial: 카메라 시리얼 (결과 폴더 이름).
+            version: 결과 버전 폴더 이름.
+            frame_shape: 원본 프레임 (높이, 너비).
+            width: 출력 가로 크기 (px).
+
+        반환:
+            (map1, map2, 축소 비율).
+
+        예외:
+            ServiceError: 현재 카메라 해상도가 결과와 다를 때.
+        """
+        key = (serial, version, tuple(frame_shape), width)
+        cache = getattr(self, "_undist_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
         r = load_result(self.result_path(serial, version), verify=False)
-        frame = self.latest_raw()
-        if frame is None:
-            raise ServiceError("카메라 프레임이 없습니다.")
-        if (frame.shape[1], frame.shape[0]) != tuple(r["image_size"]):
+        if (frame_shape[1], frame_shape[0]) != tuple(r["image_size"]):
             raise ServiceError("현재 카메라 해상도가 결과의 해상도와 다릅니다.")
-        s = width / frame.shape[1]
-        small = cv2.resize(frame, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        s = width / frame_shape[1]
+        size = (int(round(frame_shape[1] * s)), int(round(frame_shape[0] * s)))
         K = np.asarray(r["camera_matrix"], float).copy()
         K[:2] *= s
         dist = np.asarray(r["dist_coeffs"], float)
-        size = (small.shape[1], small.shape[0])
         newK, _ = cv2.getOptimalNewCameraMatrix(K, dist, size, 0.0, size)
-        und = cv2.undistort(small, K, dist, None, newK)
-        ok, buf = cv2.imencode(".jpg", und, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        m1, m2 = cv2.initUndistortRectifyMap(K, dist, None, newK, size, cv2.CV_16SC2)
+        self._undist_cache = (key, (m1, m2, s))
+        return m1, m2, s
+
+    def _undistort_jpeg(self, serial: str, version: str, frame: np.ndarray | None,
+                        width: int) -> bytes:
+        """원본 프레임 한 장을 축소 후 미리 만든 맵으로 왜곡 보정해서 JPEG 로 만든다.
+
+        인자:
+            serial: 카메라 시리얼 (결과 폴더 이름).
+            version: 결과 버전 폴더 이름.
+            frame: 원본 프레임 (없으면 ServiceError).
+            width: 출력 가로 크기 (px).
+
+        반환:
+            JPEG 바이트.
+
+        예외:
+            ServiceError: 프레임이 없거나 해상도가 다를 때.
+        """
+        if frame is None:
+            raise ServiceError("카메라 프레임이 없습니다.")
+        m1, m2, s = self._undistort_maps(serial, version, frame.shape[:2], width)
+        small = cv2.resize(frame, (m1.shape[1], m1.shape[0]), interpolation=cv2.INTER_AREA)
+        und = cv2.remap(small, m1, m2, cv2.INTER_LINEAR)
+        ok, buf = cv2.imencode(".jpg", und, [cv2.IMWRITE_JPEG_QUALITY, 80])
         return buf.tobytes()
+
+    def undistort_live(self, serial: str, version: str, after_id: int,
+                       width: int = 1100) -> tuple[int, bytes | None]:
+        """새 프레임이 들어올 때까지 기다렸다가 왜곡 보정한 JPEG 를 돌려준다 (실시간 영상용).
+
+        인자:
+            serial: 카메라 시리얼 (결과 폴더 이름).
+            version: 결과 버전 폴더 이름.
+            after_id: 마지막으로 보낸 프레임 번호.
+            width: 출력 가로 크기 (px).
+
+        반환:
+            (프레임 번호, JPEG 바이트). 시간 안에 새 프레임이 없으면 (같은 번호, None).
+
+        예외:
+            ServiceError: 해상도가 결과와 다를 때.
+        """
+        with self._frame_cond:
+            self._frame_cond.wait_for(lambda: self._jpeg_id != after_id, timeout=1.0)
+            fid, frame = self._jpeg_id, self._raw
+        if fid == after_id or frame is None:
+            return after_id, None
+        return fid, self._undistort_jpeg(serial, version, frame, width)
 
 
 def _write_active_camera(app_yaml: Path, name: str) -> None:
