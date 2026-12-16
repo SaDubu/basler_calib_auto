@@ -10,9 +10,12 @@
 <header>
   <h1>카메라 캘리브레이션</h1>
   <div id="camChip" class="chip">카메라 확인 중…</div>
+  <div id="stereoChip" class="chip" hidden>스테레오 리그 확인 중…</div>
   <nav>
-    <button data-tab="live" class="tab active">촬영</button>
-    <button data-tab="results" class="tab">결과</button>
+    <button data-tab="live" class="tab active">모노</button>
+    <button data-tab="results" class="tab">모노 결과</button>
+    <button data-tab="stereo" class="tab">스테레오</button>
+    <button data-tab="stereo-results" class="tab">스테레오 결과</button>
     <button data-tab="settings" class="tab">설정 보기</button>
   </nav>
 </header>
@@ -33,6 +36,7 @@
             <button id="btnConnect" class="primary">연결</button>
             <button id="btnDisconnect">연결 끊기</button>
           </div>
+          <label class="row"><input type="checkbox" id="chkMirror"> 좌우 반전 (거울처럼 보기, 화면 표시만)</label>
           <div id="deviceNote" class="note"></div>
         </div>
 
@@ -44,7 +48,7 @@
         <div class="card">
           <h2>가이드 촬영</h2>
           <div class="row">
-            <label>카메라~보드 거리 <input id="distInput" type="number" min="10" max="2000" step="5" style="width:5em"> cm</label>
+            <label>카메라~보드 거리 <input id="distInput" type="number" min="50" max="2000" step="5" style="width:5em"> cm</label>
           </div>
           <div class="row">
             <button id="btnStart" class="primary">촬영 시작</button>
@@ -113,8 +117,109 @@
       <pre id="configView"></pre>
     </div>
   </section>
-</main>
 <div id="toast"></div>
+<section class="tab-page" id="tab-stereo">
+  <div class="live stereo-layout">
+    <div class="stereo-main">
+      <div class="stereo-view">
+        <div class="stereo-labels"><span>왼쪽</span><span>오른쪽</span></div>
+        <div class="video"><img id="stereoStream" alt="좌우 동기화 카메라 영상"></div>
+      </div>
+      <section class="card" id="stereoCaptures" hidden>
+        <h2>촬영한 사진 쌍</h2>
+        <div id="stereoThumbs" class="thumbs stereo-thumbs"></div>
+      </section>
+    </div>
+    <aside>
+      <section class="card">
+        <h2>스테레오 리그</h2>
+        <div class="row">
+          <select id="stereoRig" aria-label="스테레오 리그"></select>
+          <button id="stereoRefresh" title="리그 목록 새로고침" type="button">↻</button>
+        </div>
+        <div class="row">
+          <button id="stereoConnect" class="primary" disabled>연결</button>
+          <button id="stereoDisconnect" disabled>연결 끊기</button>
+        </div>
+        <dl class="stereo-info" id="stereoRigInfo"></dl>
+        <p class="stereo-warning" id="stereoWarning" role="alert" hidden></p>
+        <p class="note" id="stereoConnectionNote"></p>
+      </section>
+      <section class="card">
+        <h2>내부 파라미터</h2>
+        <label class="stereo-field">왼쪽 <select id="stereoLeftResult"><option value="">쌍 사진으로 계산</option></select></label>
+        <label class="stereo-field">오른쪽 <select id="stereoRightResult"><option value="">쌍 사진으로 계산</option></select></label>
+        <p class="note" id="stereoIntrinsicsUsed" hidden></p>
+      </section>
+      <section class="card">
+        <h2>가이드 촬영</h2>
+        <div class="row stereo-distance">
+          <label>작업 거리
+            <input id="stereoNear" type="number" min="10" max="500" step="5" inputmode="decimal" aria-label="가까운 작업 거리 (cm)" placeholder="가까움">
+            ~
+            <input id="stereoFar" type="number" min="10" max="500" step="5" inputmode="decimal" aria-label="먼 작업 거리 (cm)" placeholder="멂">
+            cm</label>
+        </div>
+        <p class="note" id="stereoDistanceNote"></p>
+        <div class="row">
+          <button id="stereoStart" class="primary" disabled>촬영 시작</button>
+          <button id="stereoStop" disabled>중지</button>
+        </div>
+        <div class="row">
+          <button id="stereoSkip" disabled>현재 목표 건너뛰기</button>
+          <button id="stereoCapture" disabled>수동 촬영</button>
+        </div>
+        <button id="stereoCalibrate" class="wide" disabled>지금 계산</button>
+        <div id="stereoProgressText" class="state"></div>
+        <progress id="stereoProgress" class="stereo-progress" max="1" value="0" aria-label="촬영 진행률"></progress>
+        <div id="stereoDistances" class="stereo-distances" aria-label="목표 거리"></div>
+        <p id="stereoSummary" class="state" hidden></p>
+        <div id="stereoRecapture" class="stereo-recapture" role="status" hidden></div>
+        <button id="stereoOpenResult" class="wide" hidden>저장한 결과 보기</button>
+      </section>
+      <section class="card">
+        <h2>촬영 판정</h2>
+        <div class="stereo-check-row"><b>왼쪽</b><div id="stereoLeftChecks" class="checks"></div></div>
+        <div class="stereo-check-row"><b>오른쪽</b><div id="stereoRightChecks" class="checks"></div></div>
+        <div id="stereoSyncCheck" class="note"></div>
+        <div id="stereoHint" class="hint" aria-live="polite"></div>
+      </section>
+      <section class="card" id="stereoRawCard">
+        <h2>원본 쌍 저장 <span class="note">(체커보드 없이)</span></h2>
+        <p class="note">지금 보이는 좌우 영상을 축소·보정 없이 그대로 저장합니다. 3D 복원 입력용입니다. 가이드 촬영 중이어도 쓸 수 있습니다.</p>
+        <label class="stereo-field">장면 이름 <input id="rawScene" type="text" maxlength="64" placeholder="예: scene_001" autocomplete="off"></label>
+        <div class="row">
+          <label class="stereo-field">패턴
+            <select id="rawPattern"><option value="on">켬 (ON)</option><option value="off">끔 (OFF)</option></select></label>
+          <label class="stereo-field">종류
+            <select id="rawKind"><option value="scene">물체 장면</option><option value="empty_table">빈 작업대</option></select></label>
+        </div>
+        <label class="stereo-field">작업 거리 (cm, 선택) <input id="rawDistance" type="number" min="5" max="1000" step="1" inputmode="decimal"></label>
+        <label class="stereo-field">대상 ID (쉼표로 구분, 선택) <input id="rawTargets" type="text" placeholder="예: wrench_01, block_10mm" autocomplete="off"></label>
+        <label class="stereo-field">메모 <input id="rawNotes" type="text" maxlength="300" autocomplete="off"></label>
+        <button id="rawCapture" class="wide primary" disabled>원본 쌍 저장</button>
+        <p class="note" id="rawRoot"></p>
+        <ul id="rawList" class="raw-list"></ul>
+      </section>
+    </aside>
+  </div>
+</section>
+
+<section class="tab-page" id="tab-stereo-results">
+  <div class="results">
+    <section class="card stereo-result-list">
+      <h2>스테레오 결과 <button id="stereoResultsRefresh" class="small" title="결과 새로고침">↻</button></h2>
+      <table id="stereoResultTable">
+        <thead><tr><th>리그 / 버전</th><th>저장 시각</th><th>간격</th><th>판정</th><th>무결성</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+    <section id="stereoResultDetail" class="card detail"><p class="note">왼쪽 목록에서 결과를 선택하세요.</p></section>
+  </div>
+</section>
+
+</main>
 <script src="/static/app.js"></script>
+<script src="/static/stereo.js"></script>
 </body>
 </html>

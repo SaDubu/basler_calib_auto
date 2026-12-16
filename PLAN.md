@@ -51,24 +51,30 @@ basler_calib_auto/
 │   │   └─ checker_default.yaml
 │   └─ calibration.yaml      # 자동 촬영·이상치 제거 기준값
 ├─ core/                     # ★ 카메라 관련 코드는 모두 여기
-│   ├─ __init__.py
-│   ├─ camera.py             # pypylon 래퍼 (열기/닫기/설정/촬영)
-│   ├─ discovery.py          # 네트워크상의 카메라 검색, IP 정보
-│   ├─ config.py             # 카메라 파라미터 적용/저장 (노출, 게인, ROI, 패킷 등)
-│   ├─ stream.py             # 연속 취득 스레드, 최신 프레임 버퍼
-│   └─ trigger.py            # 소프트웨어/하드웨어 트리거 처리
+│   ├─ __init__.py           # open_camera() 등 공개 API
+│   ├─ camera.py             # pypylon 래퍼 (열기/닫기/설정/연속 취득 스레드/끊김 감지)
+│   ├─ discovery.py          # 카메라 검색, 선택한 장치 열기 (실제 + 임시/연습용)
+│   ├─ fake.py               # 카메라 없이 쓰는 가짜 카메라 (합성 영상 / 이미지 폴더)
+│   ├─ profile.py            # 카메라 프로파일·보드·설정 YAML 로더와 검증
+│   └─ errors.py             # 공통 예외
 ├─ calib/                    # 캘리브레이션 알고리즘 (카메라 비의존)
 │   ├─ patterns.py           # 체커보드 정의·검출
 │   ├─ capture_policy.py     # 자동 캡처 판단 (정지 감지, 포즈 다양성, 커버리지)
-│   ├─ guide.py              # 가이드 목표 포즈 생성, 화면 오버레이 좌표 계산
+│   ├─ guide.py              # 가이드 목표 포즈 생성, 최소 작업 거리 계산
 │   ├─ pose.py               # 검출 코너로 보드 기울기/위치 추정
 │   ├─ solver.py             # cv2.calibrateCamera 실행
 │   ├─ evaluate.py           # 재투영 오차, 이상치 제거, 리포트
-│   └─ io.py                 # 결과 저장/불러오기 (YAML/JSON)
+│   ├─ io.py                 # 결과 저장/불러오기 (YAML/JSON, SHA-256 무결성)
+│   ├─ simulate.py           # 가상의 손 (카메라 없이 가이드 촬영 시험)
+│   └─ board_pdf.py          # 인쇄용 체커보드 PDF
 ├─ app/
-│   ├─ cli.py                # 1단계: 명령줄 실행
-│   └─ server.py             # 2단계: FastAPI 웹 서버
-├─ web/                      # 2단계: 간단한 웹 UI (HTML/JS)
+│   ├─ cli.py                # 명령줄 실행
+│   ├─ guided.py             # OpenCV 창 가이드 촬영 화면
+│   ├─ service.py            # 웹 서버용 서비스 (카메라 단독 점유, 세션, 결과)
+│   ├─ server.py             # FastAPI 웹 서버
+│   └─ ui_text.py            # 화면에 한글 그리기
+├─ web/                      # 웹 UI (index.html, app.js, style.css)
+├─ docs/MANUAL.md            # 설치·사용 설명서
 ├─ data/
 │   ├─ captures/<session>/   # 캡처 이미지
 │   └─ results/<카메라 시리얼>/<날짜_버전>/   # 캘리브레이션 결과 (읽기 전용, 버전별 보관)
@@ -135,7 +141,7 @@ sensor:
   width: 2592                # 가로 해상도 (px)
   height: 1944               # 세로 해상도 (px)
   pixel_size_um: 2.2         # 픽셀 크기 (µm), 근사 카메라 행렬 계산에 사용
-  shutter: rolling           # rolling / global, rolling이면 정지 확인을 더 엄격하게 적용
+  shutter: rolling           # rolling / global (참고용. 정지 판정은 셔터 종류와 무관하게 calibration.yaml 의 capture 기준을 쓴다)
 
 lens:
   focal_length_mm: null      # 렌즈 공칭 초점거리 (mm), 가이드용 근사 행렬 계산에 사용

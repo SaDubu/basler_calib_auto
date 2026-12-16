@@ -20,7 +20,7 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.detail || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(data.detail || r.statusText), { status: r.status });
   return data;
 }
 
@@ -36,15 +36,22 @@ function toast(msg, info = false) {
 }
 
 // 버튼 동작용 POST 호출: 성공하면 알림, 실패하면 오류 알림을 띄우고 null.
+// 서버가 409(확인 필요)를 보내면 그 문구로 확인 창을 띄우고, 확인하면 force=true 로 다시 보낸다.
 //   path: POST 경로, body: 요청 JSON (없으면 null), okMsg: 성공 알림 문구 (없으면 알림 없음)
 //   반환: 응답 JSON, 실패하면 null
 async function act(path, body, okMsg) {
   try {
-    const r = await api(path, { method: "POST", body });
+    let r;
+    try {
+      r = await api(path, { method: "POST", body });
+    } catch (e) {
+      if (e.status !== 409 || !confirm(e.message + "\n\n계속할까요?")) throw e;
+      r = await api(path, { method: "POST", body: { ...(body || {}), force: true } });
+    }
     if (okMsg) toast(okMsg, true);
     return r;
   } catch (e) {
-    toast(e.message);
+    if (e.status !== 409) toast(e.message);
     return null;
   }
 }
@@ -52,17 +59,28 @@ async function act(path, body, okMsg) {
 // ------------------------------------------------------------------ 탭
 document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === b));
+  const stereoTab = b.dataset.tab.startsWith("stereo");
+  $("#camChip").hidden = stereoTab;
+  $("#stereoChip").hidden = !stereoTab;
   document.querySelectorAll(".tab-page").forEach((p) =>
     p.classList.toggle("active", p.id === "tab-" + b.dataset.tab));
-  if (!location.hash.startsWith("#" + b.dataset.tab)) history.replaceState(null, "", "#" + b.dataset.tab);
+  if (location.hash.slice(1).split("/")[0] !== b.dataset.tab) history.replaceState(null, "", "#" + b.dataset.tab);
+  // 결과 탭을 떠나면 왜곡 보정 영상을 닫는다 (보이지 않는데 서버가 계속 계산하지 않게)
+  if (b.dataset.tab !== "results" && $("#undistBox")) $("#undistBox").innerHTML = "";
   if (b.dataset.tab === "results") loadResults();
   if (b.dataset.tab === "settings") loadProfiles();
+  if (b.dataset.tab === "live") {
+    if (!$("#stream").getAttribute("src")) startStream();
+  } else {
+    $("#stream").removeAttribute("src");
+  }
 }));
 
 // ------------------------------------------------------------------ 영상
 // MJPEG 실시간 영상을 연결한다. 끊기면 1.5초 뒤 다시 연결.
 function startStream() {
   // 끊기면 다시 붙는다 (서버 재시작 등)
+  if (!$("#tab-live").classList.contains("active")) return;
   const img = $("#stream");
   img.onerror = () => setTimeout(startStream, 1500);
   img.src = "/api/stream.mjpg?t=" + Date.now();
@@ -140,6 +158,11 @@ function renderStatus(s) {
   const dist = $("#distInput");
   const dmm = (s.session && s.session.distance_mm) || s.default_distance_mm;
   if (dist && !dist.value && dmm && document.activeElement !== dist) dist.value = Math.round(dmm / 10);
+  // 이 렌즈·보드로 가이드가 화면에 들어가는 최소 거리 (서버 계산)
+  if (dist && s.min_distance_mm) {
+    const minCm = Math.ceil(s.min_distance_mm / 10);
+    if (dist.min !== String(minCm)) { dist.min = minCm; dist.title = `최소 ${minCm} cm`; }
+  }
   sessionState = s.state;
   const cam = s.camera;
   const chip = $("#camChip");
@@ -176,6 +199,7 @@ function renderStatus(s) {
     $("#progBar").style.width = "0";
     $("#thumbs").innerHTML = "";
     lastCount = -1;
+    lastThumbKey = "";
     $("#progText").textContent = "촬영 시작을 누르면 화면의 주황 점선에 보드를 맞추세요. 조건이 맞으면 자동으로 찍힙니다.";
   }
 
@@ -190,22 +214,27 @@ function renderStatus(s) {
   renderCal(s.last_calibration);
 }
 
-// 진행 지도: 3x3 위치마다 작은 십자(가운데=정면, 상하좌우=기울임)로 목표 상태를 칠한다.
 // 촬영된 사진 축소본 (최근 10장). 새 사진이 찍히면 카드가 잠깐 초록으로 깜빡인다.
+// 장수가 같아도 사진이 바뀌면(재촬영) 다시 그린다.
 let lastCount = -1;
+let lastThumbKey = "";
 //   sess: 상태의 session (captures = 찍은 사진 이름 목록)
 function renderThumbs(sess) {
   const n = sess.captures.length;
-  if (n === lastCount) return;
-  if (lastCount >= 0 && n > lastCount) {
+  const key = sess.captures.join("|");
+  if (key === lastThumbKey) return;
+  const last = sess.captures[n - 1];
+  if (lastCount >= 0 && last && !lastThumbKey.split("|").includes(last)) {
     const card = $("#btnStart").closest(".card");
     card.classList.remove("flash"); void card.offsetWidth; card.classList.add("flash");
   }
   lastCount = n;
+  lastThumbKey = key;
   $("#thumbs").innerHTML = sess.captures.slice(-10).map((nm) =>
     `<img src="/api/session/images/${encodeURIComponent(nm)}?w=160" title="${esc(nm)}" alt="">`).join("");
 }
 
+// 진행 지도: 3x3 위치마다 작은 십자(가운데=정면, 상하좌우=기울임)로 목표 상태를 칠한다.
 //   sess: 상태의 session (grid, targets, current). 없으면 지도를 비운다
 function renderMap(sess) {
   const map = $("#map");
@@ -292,9 +321,9 @@ function matrixHtml(m) {
 }
 
 // 사진별 재투영 오차 막대그래프 (한 계열, 기준선 = 이상치 기준). 막대에 마우스를 올리면 값 표시.
-//   perView: {사진 이름: 오차 px}, thr: 이상치 기준 px (점선), removed: {사진 이름: 제거 정보}
+//   perView: {이름: 오차 px}, thr: 이상치 기준 px, removed: {이름: 제거 정보}, label: 입력 유형, unit: 개수 단위
 //   반환: <svg> HTML
-function errorChart(perView, thr, removed) {
+function errorChart(perView, thr, removed, label = "사진", unit = "장") {
   const names = Object.keys(perView);
   if (!names.length) return "";
   const vals = names.map((n) => perView[n]);
@@ -312,7 +341,7 @@ function errorChart(perView, thr, removed) {
     return `<path class="bar" fill="${cls}" d="M${x0},${T + ph} V${y0 + r} Q${x0},${y0} ${x0 + r},${y0}
       H${x0 + w - r} Q${x0 + w},${y0} ${x0 + w},${y0 + r} V${T + ph} Z"><title>${esc(label)}: ${v.toFixed(3)} px</title></path>`;
   };
-  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="사진별 재투영 오차">`;
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${label}별 재투영 오차">`;
   for (const t of [0, 0.5, 1]) {
     const v = ymax * t;
     s += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#33373d"/>` +
@@ -323,8 +352,8 @@ function errorChart(perView, thr, removed) {
   for (const [nme, r] of Object.entries(removed)) s += bar(L + bw * i++, r.error_px, "#7a4a4a", nme + " (제거됨)");
   if (thr) s += `<line x1="${L}" x2="${W - R}" y1="${y(thr)}" y2="${y(thr)}" stroke="#f0a030" stroke-dasharray="5 4"/>` +
     `<text x="${W - R}" y="${y(thr) - 4}" fill="#f0a030" font-size="11" text-anchor="end">이상치 기준 ${thr.toFixed(2)} px</text>`;
-  s += `<text x="${L}" y="${H - 6}" fill="#9aa1a9" font-size="11">사진 ${names.length}장` +
-    (Object.keys(removed).length ? ` + 제거 ${Object.keys(removed).length}장(어두운 막대)` : "") + `</text></svg>`;
+  s += `<text x="${L}" y="${H - 6}" fill="#9aa1a9" font-size="11">${label} ${names.length}${unit}` +
+    (Object.keys(removed).length ? ` + 제거 ${Object.keys(removed).length}${unit}(어두운 막대)` : "") + `</text></svg>`;
   return s;
 }
 
@@ -344,7 +373,9 @@ async function showResult(serial, version) {
   const rep = d.report || {}, meta = rep.meta || {}, sum = rep.summary || {};
   const base = `/api/results/${encodeURIComponent(serial)}/${encodeURIComponent(version)}`;
   const removed = Object.fromEntries((rep.removed || []).map((r) => [r.name, r]));
-  const lastThr = (rep.removed || []).map((r) => r.threshold_px).pop();
+  // 이상치 기준선: 마지막 반복의 실제 기준 (중앙값 x factor 와 min_error_px 중 큰 값). 옛 결과는 제거 기준 → 설정값 순서
+  const histThr = (rep.history || []).map((h) => h.threshold_px).filter((v) => v != null).pop();
+  const lastThr = histThr || (rep.removed || []).map((r) => r.threshold_px).pop();
   const thr = lastThr || (meta.calibration_config && meta.calibration_config.outlier &&
     meta.calibration_config.outlier.min_error_px);
   const dist = d.dist_coeffs;
@@ -424,6 +455,22 @@ $("#btnProfile").onclick = async () => {
   if (await act("/api/profiles/active", { name: $("#profileSelect").value }, "프로파일을 바꿨습니다")) loadProfiles();
 };
 
+// ------------------------------------------------------------------ 좌우 반전 (표시만)
+// 선택은 이 브라우저에 기억하고, 서버 영상에 적용되도록 알려준다.
+async function applyMirror(on) {
+  try {
+    await api("/api/display/mirror", { method: "POST", body: { mirror: on } });
+  } catch (e) {
+    toast(e.message);
+  }
+}
+$("#chkMirror").checked = localStorage.getItem("mirror") === "1";
+$("#chkMirror").onchange = (e) => {
+  localStorage.setItem("mirror", e.target.checked ? "1" : "0");
+  applyMirror(e.target.checked);
+};
+applyMirror($("#chkMirror").checked);
+
 // ------------------------------------------------------------------ 시작
 startStream();
 loadDevices();
@@ -431,7 +478,7 @@ connectWs();
 // 주소의 #탭 (예: #results/<시리얼>/<버전>) 으로 바로 열기
 (() => {
   const [tab, serial, version] = location.hash.slice(1).split("/").map(decodeURIComponent);
-  const btn = document.querySelector(`.tab[data-tab="${tab}"]`);
+  const btn = [...document.querySelectorAll(".tab")].find((button) => button.dataset.tab === tab);
   if (btn) btn.click();
   if (tab === "results" && serial && version) showResult(serial, version);
 })();

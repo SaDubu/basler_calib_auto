@@ -18,11 +18,14 @@ py -3 -m venv .venv
 config/          설정 (사람이 수정)
   app.yaml         활성 카메라 프로파일 / 보드 선택
   cameras/         카메라별 프로파일 (카메라를 바꾸면 여기에 파일 추가)
+  rigs/            스테레오 리그 설정 (왼쪽/오른쪽 카메라 시리얼, 설계 간격·각도, 동기 방식)
   boards/          체커보드 사양 (A4 9x6 코너, 25 mm 기본값)
   calibration.yaml 자동 촬영 / 이상치 제거 / 합격 기준
-core/            카메라 관련 코드 전부 (pypylon 래퍼, FakeCamera, 프로파일 로더, 카메라 검색/선택)
+core/            카메라 관련 코드 전부 (pypylon 래퍼, FakeCamera, 프로파일 로더, 카메라 검색/선택,
+                 스테레오 리그 rig.py / 동기화 sync.py / 가짜 스테레오 리그 fake_stereo.py)
 calib/           캘리브레이션 알고리즘 (검출, 계산, 이상치 제거, 결과 저장, 보드 PDF)
-app/cli.py       명령줄 도구
+                 화면 판정 view_check.py 는 모노·스테레오 공용, 스테레오는 stereo*.py
+app/cli.py       명령줄 도구 (스테레오 명령은 app/stereo_cli.py)
 app/server.py    웹 서버 (FastAPI): API 경로
 app/service.py   웹 서버의 중심: 카메라 단독 점유, 프레임 처리 스레드, 세션/결과 관리
 web/             웹 화면 (HTML/CSS/JS, 빌드 도구 없음)
@@ -85,6 +88,24 @@ set PYLON_CAMEMU=1
 - **설정 보기 탭**: 프로파일·보드·기준값 조회, 사용할 프로파일 선택 (값 수정은 YAML 파일에서).
 - 서버 설정은 `config/app.yaml` 의 `server` (host, port, 영상 크기, JPEG 품질, 자동 연결).
 - 주요 API: `GET /api/camera/devices`, `POST /api/camera/connect`, `GET /api/stream.mjpg`, `POST /api/session/start|stop|skip|capture`, `POST /api/calibrate`, `WS /ws/status`, `GET /api/results`, `GET /api/results/{시리얼}/{버전}`. 전체 목록은 `http://localhost:8000/docs`.
+
+## 스테레오 (웹 화면 + 명령줄)
+
+웹: `python -m app.cli serve [--fake]` 후 **스테레오** / **스테레오 결과** 탭. 사용 순서는 `docs/STEREO_TEST_MANUAL.md`. 아래는 명령줄 방식.
+
+설계와 검증 기준은 `docs/STEREO_PLAN.md`. 리그 설정은 `config/rigs/<이름>.yaml` (기본: `app.yaml` 의 `active_rig`).
+
+```bat
+.venv\Scripts\python -m app.cli stereo-guided --fake          :: 두 화면 가이드 + 자동 촬영 시뮬레이션 → 계산 → 저장
+.venv\Scripts\python -m app.cli stereo-guided                 :: 실제 리그 (rigs/*.yaml 의 시리얼로 좌우 확인)
+.venv\Scripts\python -m app.cli stereo-synth --n 20 --out data\stereo_synth\demo
+.venv\Scripts\python -m app.cli stereo-calib --pairs data\stereo_synth\demo
+.venv\Scripts\python -m app.cli stereo-pairs --scene scene_001 --pattern both   :: 체커보드 없이 동기 원본 쌍 + capture.yaml 저장 (3D 복원 입력, 웹 스테레오 탭에서도 가능)
+:: 카메라별 내부 파라미터를 모노 결과로 쓰려면 --left-result / --right-result 에 모노 결과 폴더를 준다
+```
+
+결과는 `data/results_stereo/<리그 이름>/<날짜_시간>/` 에 모노와 같은 규칙(새 버전, 읽기 전용, 해시)으로 저장된다:
+`stereo.yaml` (K1, D1, K2, D2, R, T, E, F, R1, R2, P1, P2, Q), `report.json` (검증 지표, 쌍별 오차), `left.yaml` / `right.yaml` (ROS camera_info 형식).
 
 ## 결과
 

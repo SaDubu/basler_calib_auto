@@ -135,7 +135,8 @@ def make_target_pose(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
 
     distance_mm 를 주면 board_fill 대신 "카메라~보드 거리"로 크기를 정한다 (실제 작업 거리에 맞출 때).
 
-    화면 밖으로 나가면 보드를 화면 중앙 쪽으로 옮기고, 그래도 안 되면 조금 멀리 둔다.
+    화면 밖으로 나가면 보드를 화면 중앙 쪽으로 옮긴다. board_fill 모드에서는 그래도 안 되면 조금 멀리 두고,
+    거리 모드에서는 입력한 거리를 바꾸지 않고 ValueError 를 낸다 (조용히 다른 거리로 바뀌지 않게).
 
     인자:
         board: 체커보드 사양 (BoardSpec: 내부 코너 수, 칸 크기 mm).
@@ -152,7 +153,7 @@ def make_target_pose(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
         (rvec, tvec).
 
     예외:
-        ValueError: 60번 조정해도 화면 안에 안 들어갈 때 (board_fill 을 줄일 것).
+        ValueError: 60번 조정해도 화면 안에 안 들어갈 때 (board_fill 을 줄이거나 거리를 늘릴 것).
     """
     w, h = image_size
     R = _rot(yaw_deg, pitch_deg)
@@ -172,7 +173,10 @@ def make_target_pose(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
             return rvec, t
         u += (K[0, 2] - u) * 0.15
         v += (K[1, 2] - v) * 0.15
-        z *= 1.03
+        if not distance_mm:
+            z *= 1.03
+    if distance_mm:
+        raise ValueError(f"거리 {float(distance_mm):g} mm 에서는 보드가 화면 안에 들어가지 않습니다. 거리를 늘리세요.")
     raise ValueError("목표 포즈가 화면 안에 들어가지 않습니다. board_fill 을 줄이세요.")
 
 
@@ -223,6 +227,56 @@ def generate_targets(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
     return targets
 
 
+def min_working_distance(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int],
+                         tilt_deg: float = 30.0, lo: float = 50.0, hi: float = 20000.0) -> float:
+    """모든 가이드 목표(정면 + 기울임)가 화면 안에 들어가는 가장 가까운 작업 거리 (mm, 1 mm 단위로 올림).
+
+    가장 불리한 경우는 기울인 보드를 화면 가운데에 둘 때이므로, 그 자세가 들어가는 거리를 이분 탐색으로 찾는다.
+
+    인자:
+        board: 체커보드 사양 (BoardSpec: 내부 코너 수, 칸 크기 mm).
+        K: 카메라 행렬 3x3 (fx, fy, cx, cy 단위 px). 캘리브레이션 전에는 프로파일의 근사 행렬.
+        image_size: 이미지 크기 (가로, 세로) px.
+        tilt_deg: 기울임 목표 각도 (°).
+        lo: 탐색 하한 (mm).
+        hi: 탐색 상한 (mm).
+
+    반환:
+        최소 거리 (mm). hi 에서도 안 들어가면 hi.
+
+    사용 예:
+        d = min_working_distance(board, K, (2592, 1944))   # 12 mm 렌즈, 9x6/25 mm 보드 → 약 520 mm
+    """
+    def fits(d: float) -> bool:
+        """거리 d 에서 모든 포즈가 화면 가운데에 들어가는지.
+
+        인자:
+            d: 작업 거리 (mm).
+
+        반환:
+            모두 들어가면 True.
+        """
+        try:
+            for _, sy, sp in POSES:
+                make_target_pose(board, K, image_size, (K[0, 2], K[1, 2]), sy * tilt_deg,
+                                 sp * tilt_deg, 0.4, distance_mm=d)
+            return True
+        except ValueError:
+            return False
+
+    if fits(lo):
+        return lo
+    if not fits(hi):
+        return hi
+    while hi - lo > 1.0:
+        mid = (lo + hi) / 2
+        if fits(mid):
+            hi = mid
+        else:
+            lo = mid
+    return float(np.ceil(hi))
+
+
 def polygon_iou(a: np.ndarray, b: np.ndarray) -> float:
     """두 볼록 사각형의 IoU.
 
@@ -238,3 +292,62 @@ def polygon_iou(a: np.ndarray, b: np.ndarray) -> float:
     inter, _ = cv2.intersectConvexConvex(a, b)
     ua = cv2.contourArea(a) + cv2.contourArea(b) - inter
     return float(inter / ua) if ua > 0 else 0.0
+
+
+def transform_target(target: GuideTarget, R: np.ndarray, T: np.ndarray, K: np.ndarray,
+                     board: BoardSpec) -> GuideTarget:
+    """기준(왼쪽) 카메라 좌표로 만든 목표를 다른 카메라 좌표로 옮겨, 그 카메라 화면 기준 목표를 만든다 (스테레오용).
+
+    X_다른 = R · X_기준 + T 관계(stereoCalibrate 의 R, T 와 같은 정의)를 쓴다.
+    목표 번호·위치·포즈 이름·진행 상태는 그대로 두고, 자세(rvec, tvec)·화면 윤곽·기울기만 새로 계산한다.
+
+    인자:
+        target: 기준 카메라 화면 기준 목표.
+        R: 기준 → 다른 카메라 회전 행렬 3x3.
+        T: 기준 → 다른 카메라 이동 (3,) mm.
+        K: 다른 카메라의 카메라 행렬 3x3 (근사값이면 충분).
+        board: 체커보드 사양 (윤곽 계산용).
+
+    반환:
+        다른 카메라 화면 기준 GuideTarget (새 객체).
+
+    사용 예:
+        right_t = transform_target(left_t, R, T, K_right, board)
+    """
+    Rb = cv2.Rodrigues(np.asarray(target.rvec, np.float64).reshape(3))[0]
+    R2 = np.asarray(R, np.float64) @ Rb
+    t2 = np.asarray(R, np.float64) @ np.asarray(target.tvec, np.float64).reshape(3) + np.asarray(T, np.float64).reshape(3)
+    rvec2 = cv2.Rodrigues(R2)[0].reshape(3)
+    outline, _ = cv2.projectPoints(board_outline_3d(board), rvec2, t2, K, np.zeros(5))
+    yaw, pitch = yaw_pitch_from_normal(normal_from_rvec(rvec2))
+    return GuideTarget(id=target.id, pos=target.pos, pose=target.pose, rvec=rvec2, tvec=t2,
+                       outline=outline.reshape(4, 2).astype(np.float32), yaw_deg=yaw, pitch_deg=pitch,
+                       done=target.done, skipped=target.skipped, recapture=target.recapture,
+                       image_name=target.image_name, meta=dict(target.meta))
+
+
+def board_inside_image(board: BoardSpec, rvec: np.ndarray, tvec: np.ndarray, K: np.ndarray,
+                       image_size: tuple[int, int], margin_px: float = 20) -> bool:
+    """바깥 칸까지 포함한 보드 전체가 화면 안(여백 margin_px)에 들어오고 카메라 앞에 있는지.
+
+    인자:
+        board: 체커보드 사양.
+        rvec: 보드 회전 벡터 (보드 → 카메라).
+        tvec: 보드 위치 (mm).
+        K: 카메라 행렬 3x3.
+        image_size: 이미지 크기 (가로, 세로) px.
+        margin_px: 화면 가장자리 최소 여백 (px).
+
+    반환:
+        들어오면 True.
+    """
+    full = board_full_3d(board)
+    R = cv2.Rodrigues(np.asarray(rvec, np.float64).reshape(3))[0]
+    z = (R @ full.T.astype(np.float64)).T[:, 2] + float(np.asarray(tvec).reshape(3)[2])
+    if np.any(z <= 0):
+        return False
+    p, _ = cv2.projectPoints(full, np.asarray(rvec, np.float64), np.asarray(tvec, np.float64), K, np.zeros(5))
+    p = p.reshape(-1, 2)
+    w, h = image_size
+    return bool(p[:, 0].min() >= margin_px and p[:, 1].min() >= margin_px
+                and p[:, 0].max() <= w - margin_px and p[:, 1].max() <= h - margin_px)

@@ -9,6 +9,11 @@
     python -m app.cli synth --n 25               # 테스트용 합성 이미지 생성
     python -m app.cli calibrate --images <폴더>  # 캘리브레이션 + 이상치 제거 + 결과 저장
     python -m app.cli serve [--fake]             # 웹 서버 (브라우저: http://<PC IP>:8000)
+
+스테레오 (app/stereo_cli.py):
+    python -m app.cli stereo-guided [--fake]     # 두 화면 가이드 + 자동 촬영 + 계산
+    python -m app.cli stereo-synth --n 20        # 테스트용 합성 쌍 생성
+    python -m app.cli stereo-calib --pairs <폴더> # 저장된 쌍으로 스테레오 캘리브레이션
 """
 from __future__ import annotations
 
@@ -183,7 +188,10 @@ def cmd_guided(args):
     out = Path(args.out) if args.out else new_session_dir("captures")
     if args.distance is not None:
         cfg.setdefault("guide", {})["working_distance_mm"] = float(args.distance)
-    session = GuidedSession(prof, board, cfg, out)
+    try:
+        session = GuidedSession(prof, board, cfg, out)
+    except ValueError as e:   # 작업 거리가 너무 가까워 가이드가 화면에 안 들어갈 때 등
+        sys.exit(f"가이드를 만들 수 없습니다: {e}")
     if args.fake:
         from calib.simulate import SimulatedHand
         from core import FakeCamera
@@ -264,6 +272,10 @@ def cmd_calibrate(args):
         img_pts.append(det.corners)
         names.append(p.name)
     print(f"검출 {len(names)}/{len(files)}장")
+    if len(names) < 3:
+        sys.exit("보드가 검출된 사진이 3장 미만이라 캘리브레이션할 수 없습니다 (권장 15장 이상).")
+    if len(names) < cfg["capture"]["min_images"]:
+        print(f"  주의: 최소 장수({cfg['capture']['min_images']}장)보다 적어 결과가 불안정할 수 있습니다.")
     o, c = cfg["outlier"], cfg["coverage"]
     rep = calibrate_with_outlier_removal(
         obj_pts, img_pts, size, names, factor=o["factor"], min_error_px=o["min_error_px"],
@@ -354,6 +366,8 @@ def main(argv=None):
     s.add_argument("--port", type=int, help="기본: app.yaml server.port")
     s.add_argument("--no-connect", action="store_true", help="시작할 때 카메라에 자동 연결하지 않음")
     s.set_defaults(fn=cmd_serve)
+    from app.stereo_cli import add_stereo_commands
+    add_stereo_commands(sub)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(name)s: %(message)s")

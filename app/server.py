@@ -10,33 +10,42 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
-import zipfile
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from core import PROJECT_ROOT
-from .service import CalibService, ServiceError
+from .service import CalibService, ConfirmRequired
+from .stereo_routes import stereo_router
+from .stereo_service import StereoService
+from .web_responses import (call_service as _call, jpeg_response, mjpeg_response, result_file_response,
+                            result_zip_response, status_stream)
 
 log = logging.getLogger(__name__)
 WEB_DIR = PROJECT_ROOT / "web"
-BOUNDARY = "frame"
 
 
 class NameBody(BaseModel):
-    """요청 본문: {name} (프로파일 선택)."""
+    """요청 본문: {name, force} (프로파일 선택)."""
     name: str  # 프로파일 이름
+    force: bool = False  # True 면 계산하지 않은 중지 세션이 있어도 진행 (확인 후 다시 보낼 때)
 
 
 class DeviceBody(BaseModel):
-    """요청 본문: {device_id} (카메라 연결)."""
+    """요청 본문: {device_id, force} (카메라 연결)."""
     device_id: str  # 장치 ID (예: placeholder:TEMP-0001)
+    force: bool = False  # True 면 계산하지 않은 중지 세션이 있어도 진행 (확인 후 다시 보낼 때)
+
+
+class ForceBody(BaseModel):
+    """요청 본문: {force} (연결 끊기)."""
+    force: bool = False  # True 면 계산하지 않은 중지 세션이 있어도 진행 (확인 후 다시 보낼 때)
 
 
 class StartBody(BaseModel):
@@ -44,36 +53,20 @@ class StartBody(BaseModel):
     distance_mm: float | None = None  # 카메라~보드 작업 거리 (mm)
 
 
-def _call(fn, *a, **kw):
-    """서비스 오류를 HTTP 오류로 바꾼다.
-
-    인자:
-        fn: 부를 서비스 메서드.
-        *a: 위치 인자.
-        **kw: 키워드 인자.
-
-    반환:
-        fn 의 반환값.
-
-    예외:
-        HTTPException 400 (ServiceError), 404 (FileNotFoundError).
-    """
-    try:
-        return fn(*a, **kw)
-    except ServiceError as e:
-        raise HTTPException(400, str(e)) from e
-    except FileNotFoundError as e:
-        raise HTTPException(404, f"없음: {e}") from e
+class MirrorBody(BaseModel):
+    """요청 본문: {mirror} (영상 좌우 반전 표시)."""
+    mirror: bool = False  # True 면 웹 영상을 좌우 반전
 
 
 def create_app(service: CalibService | None = None, manage_service: bool = True,
-               **service_kwargs) -> FastAPI:
+               stereo_service: StereoService | None = None, **service_kwargs) -> FastAPI:
     """FastAPI 앱을 만들고 모든 API 경로를 등록한다. 서비스(CalibService)는 하나만 만들어 모든 요청이 공유한다.
     manage_service=True 면 서버 시작/종료 때 서비스도 시작/종료한다.
 
     인자:
         service: 이미 만든 서비스 (테스트용). None 이면 service_kwargs 로 새로 만든다.
-        manage_service: True 면 서버 시작/종료 때 service.start()/stop() 을 부른다.
+        manage_service: True 면 서버 시작/종료 때 두 서비스를 시작하고 정리한다.
+        stereo_service: 이미 만든 스테레오 서비스 (선택).
         **service_kwargs: CalibService 생성자로 넘길 인자 (fake, stream_width, jpeg_quality, auto_connect 등).
 
     반환:
@@ -84,6 +77,17 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         uvicorn.run(app, host='0.0.0.0', port=8000)
     """
     svc = service or CalibService(**service_kwargs)
+    stereo = stereo_service or StereoService(fake=svc.fake, board_name=svc.board_name, data_root=svc.data_root,
+                                             config_dir=svc.config_dir, stream_width=svc.stream_width,
+                                             jpeg_quality=svc.pub.jpeg_quality)
+    mode_lock = threading.RLock()
+
+    def release_stereo(force: bool) -> None:
+        """모노 연결이 스테레오 리그의 카메라를 동시에 열지 않게 한다."""
+        if stereo.owns_rig():
+            if not force:
+                raise ConfirmRequired("스테레오 리그 연결을 끊고 모노 카메라를 연결할까요?")
+            stereo.disconnect(force=True)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -92,15 +96,20 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         인자:
             app: FastAPI 앱.
         """
-        if manage_service:
-            svc.start()
         try:
+            if manage_service:
+                svc.start()
+                stereo.start()
             yield
         finally:
             if manage_service:
-                svc.stop()
+                try:
+                    stereo.stop()
+                finally:
+                    svc.stop()
 
     app = FastAPI(title="basler_calib_auto", lifespan=lifespan)
+    app.include_router(stereo_router(stereo, svc, mode_lock))
     app.state.service = svc
 
     # ------------------------------------------------------------------ 화면
@@ -151,16 +160,22 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         반환:
             JSON 응답 (CalibService 메서드의 반환값).
         """
-        return _call(svc.connect, body.device_id)
+        with mode_lock:
+            _call(release_stereo, body.force)
+            return _call(svc.connect, body.device_id, force=body.force)
 
     @app.post("/api/camera/disconnect")
-    def camera_disconnect():
+    def camera_disconnect(body: ForceBody | None = None):
         """카메라 연결을 끊는다.
+
+        인자:
+            body: {force} (선택). 409 확인 뒤 force=true 로 다시 보낸다.
 
         반환:
             JSON 응답 (CalibService 메서드의 반환값).
         """
-        return _call(svc.disconnect)
+        with mode_lock:
+            return _call(svc.disconnect, force=bool(body and body.force))
 
     @app.post("/api/camera/reconnect")
     def camera_reconnect():
@@ -169,7 +184,9 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         반환:
             JSON 응답 (CalibService 메서드의 반환값).
         """
-        return _call(svc.reconnect)
+        with mode_lock:
+            _call(release_stereo, False)
+            return _call(svc.reconnect)
 
     @app.get("/api/camera/info")
     def camera_info():
@@ -188,10 +205,7 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         반환:
             JSON 응답 (CalibService 메서드의 반환값).
         """
-        _, jpg = svc.latest_jpeg()
-        if jpg is None:
-            raise HTTPException(503, "아직 프레임이 없습니다.")
-        return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+        return jpeg_response(svc.latest_jpeg()[1])
 
     @app.get("/api/stream.mjpg")
     async def stream(request: Request, max_frames: int = 0):
@@ -204,24 +218,7 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         반환:
             multipart/x-mixed-replace 스트림.
         """
-        async def gen():
-            """새 JPEG 가 생길 때마다 multipart 조각으로 내보낸다 (브라우저가 끊으면 종료)."""
-            last, sent = -1, 0
-            while True:
-                if await request.is_disconnected():
-                    break
-                fid, jpg = svc.latest_jpeg()
-                if jpg is None or fid == last:
-                    await asyncio.sleep(0.02)
-                    continue
-                last = fid
-                yield (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\n"
-                       f"Content-Length: {len(jpg)}\r\n\r\n").encode() + jpg + b"\r\n"
-                sent += 1
-                if max_frames and sent >= max_frames:
-                    break
-        return StreamingResponse(gen(), media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
-                                 headers={"Cache-Control": "no-store"})
+        return mjpeg_response(request, lambda _: svc.latest_jpeg(), max_frames)
 
     # ------------------------------------------------------------------ 가이드 촬영 세션
     @app.get("/api/session/status")
@@ -243,7 +240,8 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         반환:
             JSON 응답 (CalibService 메서드의 반환값).
         """
-        return _call(svc.start_session, body.distance_mm if body else None)
+        with mode_lock:
+            return _call(svc.start_session, body.distance_mm if body else None)
 
     @app.post("/api/session/distance")
     def session_distance(body: StartBody):
@@ -256,6 +254,18 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
             JSON 응답 (CalibService 메서드의 반환값).
         """
         return _call(svc.set_guide_distance, body.distance_mm)
+
+    @app.post("/api/display/mirror")
+    def display_mirror(body: MirrorBody):
+        """웹 영상의 좌우 반전(표시만)을 켜거나 끈다. 저장 이미지와 계산에는 영향 없음.
+
+        인자:
+            body: {mirror}.
+
+        반환:
+            {display_mirror}.
+        """
+        return _call(svc.set_display_mirror, body.mirror)
 
     @app.post("/api/session/stop")
     def session_stop():
@@ -306,7 +316,9 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         """
         import cv2
         p = _call(svc.session_image, name)
-        img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        img = cv2.imread(str(p), cv2.IMREAD_COLOR)  # 컬러 사진은 컬러 그대로 (흑백 사진도 3채널로 읽힘)
+        if img is None:
+            raise HTTPException(404, f"사진을 읽지 못했습니다: {name}")
         s = min(1.0, max(64, min(w, 2000)) / img.shape[1])
         img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
@@ -315,20 +327,13 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
     @app.websocket("/ws/status")
     async def ws_status(ws: WebSocket):
         """WebSocket 으로 세션 상태를 0.25초마다 보낸다.
+        svc.status() 는 서비스 잠금을 기다릴 수 있으므로(촬영 저장, 카메라 연결 중) 별도 스레드에서 불러서
+        서버 전체(영상 스트림, 다른 요청)가 멈추지 않게 한다.
 
         인자:
             ws: WebSocket 연결.
-
-        반환:
-            JSON 응답 (CalibService 메서드의 반환값).
         """
-        await ws.accept()
-        try:
-            while True:
-                await ws.send_json(svc.status())
-                await asyncio.sleep(0.25)
-        except (WebSocketDisconnect, RuntimeError):
-            pass
+        await status_stream(ws, svc.status)
 
     # ------------------------------------------------------------------ 프로파일 (조회 + 활성 선택)
     @app.get("/api/profiles")
@@ -350,7 +355,8 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         반환:
             JSON 응답 (CalibService 메서드의 반환값).
         """
-        return _call(svc.set_active_profile, body.name)
+        with mode_lock:
+            return _call(svc.set_active_profile, body.name, force=body.force)
 
     # ------------------------------------------------------------------ 결과 (조회 전용)
     @app.get("/api/results")
@@ -401,10 +407,7 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
             파일 다운로드.
         """
         path = _call(svc.result_path, serial, version)
-        files = {p.name: p for p in path.iterdir() if p.is_file()}
-        if name not in files:
-            raise HTTPException(404, f"파일이 없습니다: {name}")
-        return FileResponse(files[name], filename=f"{serial}_{version}_{name}")
+        return result_file_response(path, name, f"{serial}_{version}")
 
     @app.get("/api/results/{serial}/{version}/download.zip")
     def result_zip(serial: str, version: str):
@@ -417,14 +420,7 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         반환:
             zip 파일.
         """
-        path: Path = _call(svc.result_path, serial, version)
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            for p in sorted(path.iterdir()):
-                if p.is_file():
-                    z.write(p, f"{serial}_{version}/{p.name}")
-        return Response(buf.getvalue(), media_type="application/zip", headers={
-            "Content-Disposition": f'attachment; filename="calib_{serial}_{version}.zip"'})
+        return result_zip_response(_call(svc.result_path, serial, version), f"{serial}_{version}")
 
     @app.get("/api/results/{serial}/{version}/undistort.jpg")
     def result_undistort(serial: str, version: str, w: int = 1100):
@@ -460,30 +456,13 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
             multipart/x-mixed-replace 스트림.
 
         예외:
-            400: 결과가 없거나 해상도가 다를 때 (첫 프레임 전에 확인).
+            404: 결과가 없을 때. 400: 카메라 프레임이 없거나 해상도가 다를 때 (스트림 시작 전에 확인).
         """
         w = max(200, min(w, 2600))
-        _call(svc.result_path, serial, version)
+        await asyncio.to_thread(_call, svc.check_undistort, serial, version)
 
-        async def gen():
-            """새 프레임마다 왜곡 보정한 JPEG 를 multipart 조각으로 내보낸다 (브라우저가 끊으면 종료)."""
-            last, sent = -1, 0
-            while not await request.is_disconnected():
-                try:
-                    fid, jpg = await asyncio.to_thread(svc.undistort_live, serial, version, last, w)
-                except Exception as e:  # 해상도 불일치 등: 스트림을 끝낸다
-                    log.warning("왜곡 보정 영상 중단: %s", e)
-                    break
-                if jpg is None:
-                    continue
-                last = fid
-                yield (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\n"
-                       f"Content-Length: {len(jpg)}\r\n\r\n").encode() + jpg + b"\r\n"
-                sent += 1
-                if max_frames and sent >= max_frames:
-                    break
-        return StreamingResponse(gen(), media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
-                                 headers={"Cache-Control": "no-store"})
+        return mjpeg_response(request, lambda last: svc.undistort_live(serial, version, last, w),
+                              max_frames, blocking=True)
 
     return app
 

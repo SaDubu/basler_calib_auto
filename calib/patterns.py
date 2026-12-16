@@ -27,8 +27,8 @@ class Detection:
         return np.array([c[0], c[cols - 1], c[-1], c[-cols]], np.float32)
 
 
-def _to_gray(img: np.ndarray) -> np.ndarray:
-    """컬러 이미지면 흑백으로 바꾼다.
+def to_gray(img: np.ndarray) -> np.ndarray:
+    """컬러 이미지면 흑백으로 바꾼다 (코너 검출·선명도 계산 내부용. 화면·저장 영상은 컬러 그대로 둔다).
 
     인자:
         img: 입력 이미지 (numpy 배열, 흑백 (H,W) 또는 컬러 (H,W,3), uint8).
@@ -39,6 +39,9 @@ def _to_gray(img: np.ndarray) -> np.ndarray:
     if img.ndim == 3:
         return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     return img
+
+
+_to_gray = to_gray  # 예전 이름 (호환용)
 
 
 def detect_checkerboard(img: np.ndarray, board: BoardSpec, scale: float = 1.0,
@@ -61,7 +64,7 @@ def detect_checkerboard(img: np.ndarray, board: BoardSpec, scale: float = 1.0,
         det = detect_checkerboard(img, board, scale=0.3, accurate=False)   # 미리보기용
         if det: print(det.outline)
     """
-    gray = _to_gray(img)
+    gray = to_gray(img)
     ps = board.pattern_size
     small = gray if scale >= 1.0 else cv2.resize(gray, None, fx=scale, fy=scale,
                                                  interpolation=cv2.INTER_AREA)
@@ -101,7 +104,7 @@ def sharpness(img: np.ndarray, det: Detection | None = None) -> float:
     반환:
         Laplacian 분산 (클수록 선명). 기준값은 calibration.yaml 의 min_sharpness.
     """
-    gray = _to_gray(img)
+    gray = to_gray(img)
     if det is not None:
         x, y, w, h = cv2.boundingRect(det.corners.reshape(-1, 2))
         gray = gray[max(y, 0): y + h, max(x, 0): x + w]

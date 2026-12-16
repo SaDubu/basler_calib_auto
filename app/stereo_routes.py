@@ -1,0 +1,187 @@
+"""스테레오 촬영과 읽기 전용 결과 API를 등록한다."""
+import asyncio
+
+import cv2
+from fastapi import APIRouter, HTTPException, Request, WebSocket
+from pydantic import BaseModel
+
+from .service import ConfirmRequired
+from .stereo_draw import side_by_side
+from .web_responses import (call_service, jpeg_response, mjpeg_response, result_file_response,
+                            result_zip_response, status_stream)
+
+
+class RigBody(BaseModel):
+    """연결할 리그와 모노 연결 전환 확인 여부."""
+    rig: str
+    force: bool = False
+
+
+class ForceBody(BaseModel):
+    """계산하지 않은 촬영을 남긴 채 장치를 바꾸는지 확인한다."""
+    force: bool = False
+
+
+class StereoStartBody(BaseModel):
+    """모노 결과 버전, 이번 촬영의 작업 거리 범위(mm), 이전 세션 교체 확인 여부를 지정한다."""
+    left_result: str | None = None
+    right_result: str | None = None
+    near_mm: float | None = None   # 가까운 작업 거리 (mm). far_mm 와 함께. 없으면 리그 설정 범위
+    far_mm: float | None = None    # 먼 작업 거리 (mm)
+    force: bool = False            # True 면 중지·완료된 이전 세션을 확인 없이 바꿈
+
+
+class RawPairBody(BaseModel):
+    """원본 쌍 저장 요청: 장면 이름, 패턴 상태, 종류, 메모와 선택 정보."""
+    scene_id: str
+    pattern_state: str = "on"            # on / off
+    kind: str = "scene"                  # scene / empty_table
+    notes: str = ""
+    working_distance_mm: float | None = None
+    target_ids: list[str] = []
+    projector_id: str | None = None
+    empty_table_id: str | None = None
+
+
+def stereo_router(stereo, mono, mode_lock) -> APIRouter:
+    """웹 요청을 스테레오 서비스로 보내고 장치 점유 전환을 직렬화한다."""
+    router = APIRouter()
+
+    @router.get("/api/stereo/rigs")
+    def rigs():
+        """리그 목록과 기본 리그를 반환한다."""
+        return stereo.rigs()
+
+    @router.post("/api/stereo/connect")
+    def connect(body: RigBody):
+        """모노 카메라를 쓰고 있으면 확인 뒤 해제하고 스테레오 리그를 연결한다."""
+        def switch():
+            """다른 연결을 해제하기 전에 리그 설정이 유효한지 확인한다."""
+            profile = stereo.rig_config(body.rig)
+            if mono.owns_camera():
+                if not body.force:
+                    raise ConfirmRequired("모노 카메라 연결을 끊고 스테레오 리그를 연결할까요?")
+                mono.disconnect(force=True)
+            return stereo.connect(profile, force=body.force)
+
+        with mode_lock:
+            return call_service(switch)
+
+    @router.post("/api/stereo/disconnect")
+    def disconnect(body: ForceBody | None = None):
+        """리그를 닫고 자동 재연결을 취소한다."""
+        with mode_lock:
+            return call_service(stereo.disconnect, force=bool(body and body.force))
+
+    @router.get("/api/stereo/frame.jpg")
+    def frame():
+        """좌우 화면을 합친 최신 JPEG 한 장을 반환한다."""
+        return jpeg_response(stereo.pub.latest_jpeg()[1])
+
+    @router.get("/api/stereo/stream.mjpg")
+    async def stream(request: Request, max_frames: int = 0):
+        """좌우 화면을 합친 MJPEG 스트림을 반환한다."""
+        return mjpeg_response(request, lambda _: stereo.pub.latest_jpeg(), max_frames)
+
+    @router.get("/api/stereo/session/status")
+    def session_status():
+        """현재 연결·촬영·계산 상태를 반환한다."""
+        return stereo.status()
+
+    @router.post("/api/stereo/session/start")
+    def start(body: StereoStartBody | None = None):
+        """선택한 모노 결과와 작업 거리로 스테레오 촬영을 시작한다. 이전 세션이 남아 있으면 409 로 확인을 요구한다."""
+        args = body or StereoStartBody()
+        with mode_lock:
+            return call_service(stereo.start_session, args.left_result, args.right_result,
+                                args.near_mm, args.far_mm, args.force)
+
+    @router.post("/api/stereo/session/stop")
+    def stop():
+        """자동 촬영을 중단한다."""
+        return call_service(stereo.stop_session)
+
+    @router.post("/api/stereo/session/skip")
+    def skip():
+        """다음 가이드 목표로 이동한다."""
+        return call_service(stereo.skip)
+
+    @router.post("/api/stereo/session/capture")
+    def capture():
+        """현재 영상 쌍을 수동으로 저장한다."""
+        return call_service(stereo.force_capture)
+
+    @router.post("/api/stereo/calibrate")
+    def calibrate():
+        """촬영 사진으로 백그라운드 계산을 시작한다."""
+        return call_service(stereo.calibrate_now)
+
+    @router.get("/api/stereo/session/images/{name}")
+    def session_images(name: str, w: int = 480):
+        """현재 세션의 촬영 쌍을 축소 JPEG로 반환한다."""
+        paths = call_service(stereo.session_images, name)
+        images = [cv2.imread(str(p), cv2.IMREAD_COLOR) for p in paths]
+        if any(img is None for img in images):
+            raise HTTPException(404, "촬영 이미지를 읽을 수 없습니다.")
+        vis = side_by_side(*images, max(100, min(w, 2000, images[0].shape[1] * 2)))
+        ok, jpeg = cv2.imencode(".jpg", vis)
+        return jpeg_response(jpeg.tobytes() if ok else None)
+
+    @router.post("/api/stereo/pairs/capture")
+    def capture_raw_pair(body: RawPairBody):
+        """체커보드 없이 지금의 동기 쌍을 원본 그대로 저장한다 (촬영 세션 상태와 무관)."""
+        return call_service(stereo.capture_raw, body.scene_id, body.pattern_state, body.kind, body.notes,
+                            body.working_distance_mm, body.target_ids, body.projector_id, body.empty_table_id)
+
+    @router.get("/api/stereo/pairs")
+    def raw_pairs(limit: int = 60):
+        """저장된 원본 쌍 목록을 반환한다."""
+        return stereo.raw_pairs(max(1, min(limit, 500)))
+
+    @router.get("/api/stereo/pairs/{kind}/{scene_id}/{name}")
+    def raw_pair_image(kind: str, scene_id: str, name: str, w: int = 480):
+        """저장된 원본 파일 하나를 축소 JPEG 미리보기로 반환한다 (원본 파일은 바뀌지 않음)."""
+        path = call_service(stereo.raw_pair_file, kind, scene_id, name)
+        img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if img is None:
+            raise HTTPException(404, "이미지를 읽을 수 없습니다.")
+        scale = max(100, min(w, 2000)) / img.shape[1]
+        if scale < 1:
+            img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        ok, jpeg = cv2.imencode(".jpg", img)
+        return jpeg_response(jpeg.tobytes() if ok else None)
+
+    @router.websocket("/ws/stereo/status")
+    async def ws_status(ws: WebSocket):
+        """정기적으로 스테레오 상태를 전송한다."""
+        await status_stream(ws, stereo.status)
+
+    @router.get("/api/stereo/results")
+    def results():
+        """저장된 리그 결과 목록을 반환한다."""
+        return stereo.results()
+
+    @router.get("/api/stereo/results/{rig}/{version}")
+    def result_detail(rig: str, version: str):
+        """저장한 행렬, 지표와 무결성 검사 상태를 반환한다."""
+        return call_service(stereo.result_detail, rig, version)
+
+    @router.get("/api/stereo/results/{rig}/{version}/files/{name}")
+    def result_file(rig: str, version: str, name: str):
+        """결과 파일 하나를 다운로드한다."""
+        path = call_service(stereo.result_path, rig, version)
+        return result_file_response(path, name, f"{rig}_{version}")
+
+    @router.get("/api/stereo/results/{rig}/{version}/download.zip")
+    def result_zip(rig: str, version: str):
+        """저장된 버전을 ZIP으로 다운로드한다."""
+        path = call_service(stereo.result_path, rig, version)
+        return result_zip_response(path, f"{rig}_{version}")
+
+    @router.get("/api/stereo/results/{rig}/{version}/rectify.mjpg")
+    async def rectify_stream(request: Request, rig: str, version: str, w: int = 1100, max_frames: int = 0):
+        """선택한 결과를 현재 리그 영상에 적용한 실시간 정렬 화면을 반환한다."""
+        reader = await asyncio.to_thread(call_service, stereo.rectify_preview, rig, version, max(200, min(w, 2400)))
+        return mjpeg_response(request, reader, max_frames, blocking=True)
+
+    return router

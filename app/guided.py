@@ -82,7 +82,19 @@ def _arrow(img, a, b, color, thick=3, tip=0.25):
     cv2.arrowedLine(img, a, b, color, thick, cv2.LINE_AA, tipLength=tip)
 
 
-def _tilt_gauge(img, center, radius, now, goal, texts):
+def flip_hint_arrows(text: str) -> str:
+    """안내 문구의 좌우 화살표(←→)를 서로 바꾼다. 좌우 반전 화면에서 안내 방향이 보이는 대로 맞게 한다.
+
+    인자:
+        text: 안내 문구.
+
+    반환:
+        ← 와 → 를 맞바꾼 문구.
+    """
+    return text.translate(str.maketrans("←→", "→←"))
+
+
+def _tilt_gauge(img, center, radius, now, goal, texts, mirror=False):
     """수평계 모양 기울기 게이지. 점이 있는 쪽 = 뒤로 가 있는(가야 할) 모서리.
 
     가로: 왼쪽 = 왼쪽 모서리가 뒤로, 세로: 아래 = 아래 모서리가 뒤로. 바깥 원 = 45°.
@@ -94,6 +106,7 @@ def _tilt_gauge(img, center, radius, now, goal, texts):
         now: 현재 (yaw, pitch)°, 없으면 None.
         goal: 목표 (yaw, pitch)°, 없으면 None.
         texts: 나중에 한꺼번에 그릴 글자 목록 (여기에 추가한다).
+        mirror: True 면 좌우 반전 화면에 맞춰 가로 방향을 뒤집는다.
     """
     cx, cy = center
     cv2.circle(img, center, radius + 6, (30, 30, 30), -1, cv2.LINE_AA)
@@ -112,7 +125,7 @@ def _tilt_gauge(img, center, radius, now, goal, texts):
             (x, y) px.
         """
         yaw, pitch = yp
-        x = np.clip(-yaw / 45.0, -1.1, 1.1) * radius
+        x = np.clip(-yaw / 45.0, -1.1, 1.1) * radius * (-1 if mirror else 1)
         y = np.clip(pitch / 45.0, -1.1, 1.1) * radius
         return int(cx + x), int(cy + y)
     if goal is not None:
@@ -127,18 +140,21 @@ def _tilt_gauge(img, center, radius, now, goal, texts):
 
 
 def render(frame: np.ndarray, st: FrameState, session: GuidedSession, scale: float,
-           banner: tuple[str, str] | None = None, show_keys: bool = True) -> np.ndarray:
+           banner: tuple[str, str] | None = None, show_keys: bool = True,
+           compact: bool = False, mirror: bool = False) -> np.ndarray:
     """한 프레임의 판정 결과(FrameState)를 영상 위에 그린다: 가이드 점선, 검출 보드, 이동/기울임 화살표,
     상태 칩, 안내 문구, 기울기 게이지, 진행 지도. OpenCV 창과 웹 화면이 같은 함수를 쓴다.
     show_keys=False 면 키보드 안내 줄을 빼고 그린다 (웹용).
 
     인자:
-        frame: 카메라 원본 프레임 (흑백 uint8 배열, 크기 = 센서 해상도).
+        frame: 카메라 원본 프레임 (흑백 (H,W) 또는 컬러 (H,W,3) BGR uint8, 크기 = 센서 해상도).
         st: 이 프레임의 판정 결과.
         session: 진행 지도·장수를 그리기 위한 세션.
         scale: 원본 대비 화면 배율 (예: 1100 / 2592).
         banner: 화면 아래에 띄울 (한국어, 영어) 문구. None 이면 없음.
         show_keys: False 면 키보드 안내 줄을 생략 (웹).
+        compact: 스테레오 웹의 좁은 영상에 맞춰 상태 표시를 줄인다.
+        mirror: True 면 영상과 가이드 그림·게이지를 좌우 반전해 거울처럼 보여준다 (글자와 저장 이미지는 그대로).
 
     반환:
         화면용 BGR 이미지 (가로 = 원본 x scale).
@@ -183,35 +199,50 @@ def render(frame: np.ndarray, st: FrameState, session: GuidedSession, scale: flo
         texts.append(("앞으로", "front", tuple((mq + off_q - [30, 12]).astype(int)), GREEN, 22))
     if st.all_ok:
         cv2.rectangle(vis, (0, 0), (W - 1, H - 1), GREEN, 8)
+    if mirror:
+        # 그림(영상+가이드)만 뒤집고, 글자는 아래에서 읽히는 모양으로 새로 그린다.
+        vis = np.ascontiguousarray(vis[:, ::-1])
+        # 뒤로/앞으로 글자는 모서리 옆에 붙어 있으므로 뒤집힌 위치로 옮긴다 (글자 중심 기준).
+        for i, (ko_t, en_t, (tx, ty), col, size) in enumerate(texts):
+            half = 20 if ko_t == "뒤로" else 30
+            texts[i] = (ko_t, en_t, (W - tx - 2 * half, ty), col, size)
 
-    # 왼쪽 위: 목표, 장수, 상태 칩, 짧은 안내 한 줄
-    ov = vis.copy()
-    cv2.rectangle(ov, (0, 0), (600, 150), (0, 0, 0), -1)
-    vis = cv2.addWeighted(ov, 0.55, vis, 0.45, 0)
-    # 목표 설명 문구는 넣지 않는다 (주황 점선과 화살표로 충분)
-    done_ko = "" if t else " · 모든 목표 완료"
-    done_en = "" if t else " | all targets done"
-    texts.append((f"촬영 {session.n_captured} / {session.target_images}장{done_ko}",
-                  f"Captured {session.n_captured}/{session.target_images}{done_en}", (12, 22), WHITE, 18))
-    x = 12
-    for name_ko, name_en, c in (("위치", "Pos", st.iou), ("기울기", "Tilt", st.tilt),
-                                ("수평", "Level", st.roll), ("정지", "Still", st.still),
-                                ("선명", "Sharp", st.sharp)):
-        texts.append((f"{'●' if c.ok else '○'}{name_ko}", f"{'*' if c.ok else '-'}{name_en}",
-                       (x, 62), GREEN if c.ok else (150, 150, 150), 17))
-        x += 88
-    if st.hints:
-        texts.append((st.hints[0], st.hints_en[0], (12, 88), WHITE, 28))
-    if len(st.hints) > 1:
-        texts.append(("· " + " · ".join(st.hints[1:]), "· " + " · ".join(st.hints_en[1:]),
-                      (12, 128), WHITE, 16))
+    if compact:
+        # 좌우 판정과 자세 안내는 웹 옆 패널에서 볼 수 있다.
+        if W >= 250:
+            _tilt_gauge(vis, (W - 45, 48), 30, cue.tilt_now, cue.tilt_goal, texts, mirror)
+    else:
+        # 왼쪽 위: 목표, 장수, 상태 칩, 짧은 안내 한 줄
+        ov = vis.copy()
+        cv2.rectangle(ov, (0, 0), (600, 150), (0, 0, 0), -1)
+        vis = cv2.addWeighted(ov, 0.55, vis, 0.45, 0)
+        # 목표 설명 문구는 넣지 않는다 (주황 점선과 화살표로 충분)
+        done_ko = "" if t else " · 모든 목표 완료"
+        done_en = "" if t else " | all targets done"
+        texts.append((f"촬영 {session.n_captured} / {session.target_images}장{done_ko}",
+                      f"Captured {session.n_captured}/{session.target_images}{done_en}", (12, 22), WHITE, 18))
+        x = 12
+        for name_ko, name_en, c in (("위치", "Pos", st.iou), ("기울기", "Tilt", st.tilt),
+                                    ("수평", "Level", st.roll), ("정지", "Still", st.still),
+                                    ("선명", "Sharp", st.sharp)):
+            texts.append((f"{'●' if c.ok else '○'}{name_ko}", f"{'*' if c.ok else '-'}{name_en}",
+                           (x, 62), GREEN if c.ok else (150, 150, 150), 17))
+            x += 88
+        hints, hints_en = list(st.hints), list(st.hints_en)
+        if mirror:   # 화면이 뒤집혀 있으면 ←→ 안내도 보이는 방향으로
+            hints, hints_en = [flip_hint_arrows(h) for h in hints], [flip_hint_arrows(h) for h in hints_en]
+        if hints:
+            texts.append((hints[0], hints_en[0], (12, 88), WHITE, 28))
+        if len(hints) > 1:
+            texts.append(("· " + " · ".join(hints[1:]), "· " + " · ".join(hints_en[1:]),
+                          (12, 128), WHITE, 16))
 
-    # 오른쪽 위: 기울기 게이지
-    _tilt_gauge(vis, (530, 66), 50, cue.tilt_now, cue.tilt_goal, texts)
+        # 오른쪽 위: 기울기 게이지
+        _tilt_gauge(vis, (530, 66), 50, cue.tilt_now, cue.tilt_goal, texts, mirror)
 
     # 오른쪽 아래: 진행 지도
     g = session.gcfg
-    cell, gap = 20, 12
+    cell, gap = (max(5, min(11, W // 48)), 5) if compact else (20, 12)
     gw = g["grid_cols"] * 3 * cell + (g["grid_cols"] - 1) * gap
     gh = g["grid_rows"] * 3 * cell + (g["grid_rows"] - 1) * gap
     x0, y0 = W - gw - 12, H - gh - 12
@@ -254,7 +285,6 @@ def run_guided(cam, session: GuidedSession, results_root: Path, display_width: i
     banner: tuple[str, str] | None = None
     banner_until = 0.0
     result_path = None
-    auto_calibrated_at = -1
     last_id = -1
     cam.start_stream()
     try:
@@ -283,14 +313,13 @@ def run_guided(cam, session: GuidedSession, results_root: Path, display_width: i
                 banner_until = now + 1.5
             elif key == ord("c"):
                 do_cal = True
-            if (session.finished_capturing and session.can_calibrate
-                    and auto_calibrated_at != session.n_captured):
+            if session.should_auto_calibrate():
                 do_cal = True
             if do_cal:
                 if not session.can_calibrate:
                     banner = (f"최소 {session.min_images}장이 필요합니다", f"Need {session.min_images} images")
                 else:
-                    auto_calibrated_at = session.n_captured
+                    session.mark_auto_calibrated()
                     rep = session.calibrate()
                     r = rep.result
                     log.info("캘리브레이션 RMS %.4f px, 제거 %d, 재촬영 %d", r.rms, len(rep.removed),
@@ -305,7 +334,6 @@ def run_guided(cam, session: GuidedSession, results_root: Path, display_width: i
                             extra_report=rep.to_dict())
                         banner = (f"완료! RMS {r.rms:.3f}px · 제거 {len(rep.removed)}장 · 저장됨",
                                   f"Done. RMS {r.rms:.3f}px, removed {len(rep.removed)}, saved")
-                        auto_calibrated_at = session.n_captured
                     banner_until = now + 3600
             vis = render(frame, st, session, scale, banner if now < banner_until else None)
             cv2.imshow(win, vis)

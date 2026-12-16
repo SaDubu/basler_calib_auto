@@ -21,6 +21,23 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = PROJECT_ROOT / "config"
 
 
+# 허용 픽셀 포맷. 컬러 포맷이면 카메라가 (H, W, 3) BGR uint8 영상을 돌려준다.
+MONO_FORMATS = ("Mono8", "Mono12", "Mono12Packed")
+COLOR_FORMATS = ("BayerRG8", "BayerGB8", "BayerGR8", "BayerBG8", "RGB8", "BGR8")
+
+
+def is_color_format(pixel_format: str) -> bool:
+    """픽셀 포맷이 컬러(Bayer / RGB / BGR)인지.
+
+    인자:
+        pixel_format: 프로파일의 acquisition.pixel_format 값.
+
+    반환:
+        컬러면 True, 흑백(Mono*)이면 False.
+    """
+    return pixel_format in COLOR_FORMATS
+
+
 @dataclass
 class CameraSection:
     """프로파일 [camera]: 모델명, 시리얼, IP, 인터페이스."""
@@ -36,7 +53,7 @@ class SensorSection:
     width: int = 0  # 가로 해상도 (px)
     height: int = 0  # 세로 해상도 (px)
     pixel_size_um: float = 0.0  # 픽셀 크기 (µm)
-    shutter: str = "rolling"  # rolling / global
+    shutter: str = "rolling"  # rolling / global (참고용 기록, 정지 판정 기준에는 쓰지 않음)
 
 
 @dataclass
@@ -48,7 +65,7 @@ class LensSection:
 @dataclass
 class AcquisitionSection:
     """프로파일 [acquisition]: 픽셀 포맷, 노출, 게인, 프레임 속도."""
-    pixel_format: str = "Mono8"  # Mono8 / Mono12 / Mono12Packed
+    pixel_format: str = "Mono8"  # 흑백: Mono8 / Mono12 / Mono12Packed, 컬러: BayerRG8 등 / RGB8 / BGR8
     exposure_us: float = 5000.0  # 노출 시간 (µs)
     gain_db: float = 0.0  # 게인 (dB)
     frame_rate: float = 10.0  # 프레임 속도 (fps)
@@ -80,6 +97,15 @@ class CameraProfile:
             (가로, 세로) px.
         """
         return (self.sensor.width, self.sensor.height)
+
+    @property
+    def is_color(self) -> bool:
+        """컬러 카메라 설정인지 (pixel_format 이 Bayer / RGB / BGR 이면 True).
+
+        반환:
+            True 면 grab() 결과가 (H, W, 3) BGR, False 면 (H, W) 흑백.
+        """
+        return is_color_format(self.acquisition.pixel_format)
 
     def approx_camera_matrix(self) -> np.ndarray:
         """캘리브레이션 전 가이드/기울기 추정용 근사 카메라 행렬.
@@ -296,8 +322,9 @@ def validate_profile(p: CameraProfile) -> None:
         errs.append("sensor.shutter 는 rolling / global 중 하나여야 합니다.")
     if p.lens.focal_length_mm is not None and not (1 <= p.lens.focal_length_mm <= 300):
         errs.append("lens.focal_length_mm 범위(1~300 mm)를 벗어났습니다.")
-    if a.pixel_format not in ("Mono8", "Mono12", "Mono12Packed"):
-        errs.append("acquisition.pixel_format 은 Mono8 / Mono12 / Mono12Packed 중 하나여야 합니다.")
+    if a.pixel_format not in MONO_FORMATS + COLOR_FORMATS:
+        errs.append("acquisition.pixel_format 은 " + " / ".join(MONO_FORMATS + COLOR_FORMATS)
+                    + " 중 하나여야 합니다.")
     if not (10 <= a.exposure_us <= 10_000_000):
         errs.append("acquisition.exposure_us 범위(10 µs ~ 10 s)를 벗어났습니다.")
     if not (0 <= a.gain_db <= 48):

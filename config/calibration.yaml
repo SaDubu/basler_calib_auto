@@ -34,3 +34,23 @@ coverage:
 
 acceptance:
   max_rms_px: 0.3            # 합격 기준: 최종 RMS 재투영 오차 (px)
+
+# ---------------------------------------------------------------- 스테레오 (docs/STEREO_PLAN.md)
+stereo:
+  target_pairs: 20          # 목표 쌍 수 (두 화면 모두에 보드가 보이는 사진 쌍)
+  min_pairs: 12             # 이상치 제거 후에도 남아야 하는 최소 쌍 수
+  holdout_fraction: 0.2     # 검증용으로 계산에서 빼 둘 비율 (검증 지표는 이 쌍들로 계산)
+  min_holdout: 3            # 검증용 최소 쌍 수
+  right_min_iou: 0.4        # 오른쪽 화면 가이드 겹침 하한 (설계값 근사라서 왼쪽보다 완화)
+  distances: 3              # 가이드 거리 단계 수 (리그 working_range_mm 를 나눔)
+  rectify_alpha: 0.0        # 정렬 화면: 0 = 유효 영역만, 1 = 원본 전체 보존
+  rectify_zero_disparity: false  # true = 두 화면 주점을 같게 (평행 리그용). 수렴형 리그에서 true 면 화면이 크게 확대됨
+  refine: fixed             # fixed = 내부 파라미터 고정 / joint = 함께 미세 조정 시도 (검증이 좋아질 때만 채택)
+
+acceptance_stereo:          # 합격 기준 (목표 깊이 정밀도 0.3 mm @1 m 기준, 실제 데이터로 조정 예정)
+  max_rms_px: 0.3           # 스테레오 재투영 RMS (px)
+  max_epipolar_mean_px: 0.15  # 에피폴라 오차 평균 (px)
+  max_row_err_p95_px: 0.25  # 정렬 후 행 차이 95% (px)
+  max_length_err_pct: 0.1   # 삼각측량한 보드 대각선 길이 오차 (%)
+  max_plane_rms_mm: 0.1     # 삼각측량한 보드 코너의 평면 잔차 RMS (mm)
+
