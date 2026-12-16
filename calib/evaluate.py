@@ -51,7 +51,7 @@ class OutlierReport:
     result: CalibrationResult                      # 최종 결과
     removed: list[dict] = field(default_factory=list)       # [{name, error_px, iteration}]
     recapture: list[dict] = field(default_factory=list)     # 빼면 커버리지가 비어서 재촬영 요청
-    history: list[dict] = field(default_factory=list)       # 반복별 {iteration, rms, n}
+    history: list[dict] = field(default_factory=list)       # 반복별 {iteration, rms, n, threshold_px}
     coverage: float = 0.0  # 최종 사진들의 화면 커버리지 (0~1)
     stop_reason: str = ""  # 반복을 멈춘 이유 (converged, no_outliers, min_images ...)
 
@@ -67,6 +67,71 @@ class OutlierReport:
             "per_view_errors": {n: round(float(e), 4) for n, e in
                                 zip(self.result.image_names, self.result.per_view_errors)},
         }
+
+
+@dataclass
+class OutlierSelection:
+    """한 번의 이상치 고르기 결과 (select_outliers)."""
+    threshold: float | None = None  # 이번 기준 (px). 판단하지 못했으면 None
+    drop: list[int] = field(default_factory=list)  # 뺄 항목의 위치 (입력 목록 기준)
+    protected: list[tuple[int, set]] = field(default_factory=list)  # 이상치지만 빼면 칸이 비어 남긴 항목 (위치, 비는 칸)
+    stop: str | None = None  # 더 뺄 것이 없을 때 이유 (no_outliers / min_images / only_protected_outliers)
+
+
+def select_outliers(errors: np.ndarray, cells: list[set] | None = None, factor: float = 2.0,
+                    min_error_px: float = 0.5, max_drop_fraction: float = 0.1,
+                    min_keep: int = 15) -> OutlierSelection:
+    """이상치 고르기 규칙 (모노 사진별 / 스테레오 쌍별 공용). 계산은 하지 않고 '무엇을 뺄지'만 정한다.
+
+    규칙:
+    - 이상치 후보: 오차 > max(중앙값 x factor, min_error_px), 오차가 큰 것부터
+    - 한 번에 최대 max_drop_fraction 비율(최소 1개)만, min_keep 아래로는 빼지 않음
+    - cells 를 주면, 빼면 화면 격자 칸이 비게 되는 항목은 빼지 않고 protected 에 올림
+
+    인자:
+        errors: 항목별 오차 (px), 길이 N.
+        cells: 항목별로 덮는 격자 칸 집합 (길이 N). None 이면 커버리지 보호를 하지 않는다.
+            스테레오는 왼쪽/오른쪽 칸을 구분해서 넣는다 (예: ('L', 열, 행)).
+        factor: 이상치 기준 배수 (중앙값 x factor).
+        min_error_px: 이 값 이하 오차는 이상치로 보지 않는다 (px).
+        max_drop_fraction: 한 번에 뺄 수 있는 최대 비율 (0~1).
+        min_keep: 이 개수 아래로는 빼지 않는다.
+
+    반환:
+        OutlierSelection.
+
+    사용 예:
+        sel = select_outliers(np.array([0.2, 0.21, 0.9]), min_keep=2, min_error_px=0.3)
+        print(sel.drop)   # [2]
+    """
+    errs = np.asarray(errors, dtype=float)
+    n = len(errs)
+    thr = max(float(np.median(errs)) * factor, min_error_px)
+    out = OutlierSelection(threshold=thr)
+    cand = [int(k) for k in np.argsort(-errs) if errs[k] > thr]
+    if not cand:
+        out.stop = "no_outliers"
+        return out
+    budget = min(max(1, int(n * max_drop_fraction)), n - min_keep)
+    if budget <= 0:
+        out.stop = "min_images"
+        return out
+    for k in cand:
+        if len(out.drop) >= budget:
+            break
+        if cells is not None:
+            others = set()
+            for j in range(n):
+                if j != k and j not in out.drop:
+                    others |= cells[j]
+            lost = cells[k] - others
+            if lost:
+                out.protected.append((k, lost))
+                continue
+        out.drop.append(k)
+    if not out.drop:
+        out.stop = "only_protected_outliers"
+    return out
 
 
 def calibrate_with_outlier_removal(
@@ -131,38 +196,25 @@ def calibrate_with_outlier_removal(
         if it == max_iterations:
             break
         errs = res.per_view_errors
-        thr = max(float(np.median(errs)) * factor, min_error_px)
-        cand = [k for k in np.argsort(-errs) if errs[k] > thr]
-        if not cand:
-            stop = "no_outliers"
+        cells = ([coverage_cells(img_pts[i], image_size, grid) for i in idx]
+                 if protect_coverage else None)
+        sel = select_outliers(errs, cells, factor=factor, min_error_px=min_error_px,
+                              max_drop_fraction=max_drop_fraction, min_keep=min_images)
+        if sel.threshold is not None:
+            history[-1]["threshold_px"] = round(sel.threshold, 4)   # 이번 반복의 이상치 기준 (결과 화면 그래프용)
+        for k, lost in sel.protected:
+            name = image_names[idx[k]]
+            if name not in recapture_names:
+                recapture_names.add(name)
+                recapture.append({"name": name, "error_px": round(float(errs[k]), 4),
+                                  "uncovered_cells": sorted(lost)})
+        for k in sel.drop:
+            removed.append({"name": image_names[idx[k]], "error_px": round(float(errs[k]), 4),
+                            "iteration": it, "threshold_px": round(sel.threshold, 4)})
+        if sel.stop:
+            stop = sel.stop
             break
-        budget = min(max(1, int(len(idx) * max_drop_fraction)), len(idx) - min_images)
-        if budget <= 0:
-            stop = "min_images"
-            break
-        drop = []
-        for k in cand:
-            if len(drop) >= budget:
-                break
-            i = idx[k]
-            if protect_coverage:
-                others = set()
-                for j in idx:
-                    if j != i and j not in drop:
-                        others |= coverage_cells(img_pts[j], image_size, grid)
-                lost = coverage_cells(img_pts[i], image_size, grid) - others
-                if lost:
-                    if image_names[i] not in recapture_names:
-                        recapture_names.add(image_names[i])
-                        recapture.append({"name": image_names[i], "error_px": round(float(errs[k]), 4),
-                                          "uncovered_cells": sorted(lost)})
-                    continue
-            drop.append(i)
-            removed.append({"name": image_names[i], "error_px": round(float(errs[k]), 4),
-                            "iteration": it, "threshold_px": round(thr, 4)})
-        if not drop:
-            stop = "only_protected_outliers"
-            break
+        drop = [idx[k] for k in sel.drop]
         idx = [i for i in idx if i not in drop]
     cov = coverage([img_pts[i] for i in idx], image_size, grid)
     return OutlierReport(result=res, removed=removed, recapture=recapture, history=history,

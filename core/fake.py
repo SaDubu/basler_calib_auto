@@ -20,6 +20,28 @@ from .profile import BoardSpec, CameraProfile
 IMG_EXTS = {".png", ".bmp", ".tif", ".tiff", ".jpg", ".jpeg"}
 
 
+# 컬러 가짜 영상의 색 (BGR): 약간 따뜻한 흰 종이, 검은 잉크, 푸른 회색 배경.
+PAPER_BGR = (212, 226, 236)
+INK_BGR = (32, 26, 24)
+BACKGROUND_BGR = (120, 96, 70)
+
+
+def blank_frame(size: tuple[int, int], color: bool = False) -> np.ndarray:
+    """보드가 없는 빈 화면 (배경색만).
+
+    인자:
+        size: 이미지 크기 (가로, 세로) px.
+        color: True 면 (H, W, 3) BGR 배경, False 면 (H, W) 흑백 90.
+
+    반환:
+        uint8 이미지.
+    """
+    w, h = size
+    if color:
+        return np.full((h, w, 3), BACKGROUND_BGR, np.uint8)
+    return np.full((h, w), 90, np.uint8)
+
+
 def render_board_view(
     board: BoardSpec,
     K: np.ndarray,
@@ -29,8 +51,9 @@ def render_board_view(
     dist: np.ndarray | None = None,
     noise: float = 2.0,
     rng: np.random.Generator | None = None,
+    color: bool = False,
 ) -> np.ndarray:
-    """주어진 포즈로 체커보드를 투영한 8bit 흑백 이미지를 만든다 (테스트용).
+    """주어진 포즈로 체커보드를 투영한 8bit 이미지를 만든다 (테스트용). color=True 면 BGR 컬러.
 
     보드 좌표계: 첫 내부 코너가 원점, 단위 mm. 바깥 테두리 한 칸 + 흰 여백 포함.
 
@@ -43,9 +66,10 @@ def render_board_view(
         dist: 왜곡 계수 (k1, k2, p1, p2, k3). None 이면 왜곡 없음.
         noise: 가우시안 잡음 표준편차 (밝기 단위). 0 이면 잡음 없음.
         rng: 잡음용 난수 생성기. None 이면 새로 만든다.
+        color: True 면 컬러 카메라 흉내 (약간 따뜻한 흰 종이 + 푸른 배경, (H, W, 3) BGR).
 
     반환:
-        (H, W) uint8 흑백 이미지.
+        흑백이면 (H, W) uint8, color=True 면 (H, W, 3) uint8 BGR 이미지.
 
     사용 예:
         img = render_board_view(board, K, rvec, tvec, (2592, 1944))
@@ -57,7 +81,9 @@ def render_board_view(
     margin = sq  # 흰 여백
     tw = int(round((cols * sq + 2 * margin) * ppm))
     th = int(round((rows * sq + 2 * margin) * ppm))
-    tex = np.full((th, tw), 230, np.uint8)
+    tex = np.full((th, tw, 3) if color else (th, tw), 230, np.uint8)
+    if color:
+        tex[:] = PAPER_BGR
     for r in range(rows):
         for c in range(cols):
             if (r + c) % 2 == 0:
@@ -65,7 +91,7 @@ def render_board_view(
                 y0 = int(round((margin + r * sq) * ppm))
                 x1 = int(round((margin + (c + 1) * sq) * ppm))
                 y1 = int(round((margin + (r + 1) * sq) * ppm))
-                tex[y0:y1, x0:x1] = 25
+                tex[y0:y1, x0:x1] = INK_BGR if color else 25
     # 텍스처 픽셀 -> 보드 mm 좌표 (첫 내부 코너 = 원점)
     off = margin + sq
     tex_corners = np.array([[0, 0], [tw, 0], [tw, th], [0, th]], np.float32)
@@ -74,14 +100,15 @@ def render_board_view(
     img_pts, _ = cv2.projectPoints(obj, rvec, tvec, K, np.zeros(5))
     H = cv2.getPerspectiveTransform(tex_corners, img_pts.reshape(4, 2).astype(np.float32))
     out = cv2.warpPerspective(tex, H, (w, h), flags=cv2.INTER_AREA,
-                              borderMode=cv2.BORDER_CONSTANT, borderValue=90)
+                              borderMode=cv2.BORDER_CONSTANT, borderValue=BACKGROUND_BGR if color else 90)
     if dist is not None and np.any(dist):
         # 왜곡 적용: 출력 픽셀 -> 이상적 픽셀 좌표를 계산해서 remap
         ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
         pts = np.stack([xs.ravel(), ys.ravel()], 1).reshape(-1, 1, 2)
         und = cv2.undistortPoints(pts, K, dist, P=K).reshape(h, w, 2)
         out = cv2.remap(out, und[..., 0], und[..., 1], cv2.INTER_LINEAR,
-                        borderMode=cv2.BORDER_CONSTANT, borderValue=90)
+                        borderMode=cv2.BORDER_CONSTANT,
+                        borderValue=BACKGROUND_BGR if color else 90)
     if noise > 0:
         rng = rng or np.random.default_rng()
         out = np.clip(out.astype(np.float32) + rng.normal(0, noise, out.shape), 0, 255).astype(np.uint8)
@@ -190,7 +217,10 @@ class FakeCamera:
         self._stream_stop = threading.Event()  # 스트림 종료 신호
         self._latest: np.ndarray | None = None  # 가장 최근 프레임
         self._latest_id = 0  # 프레임 번호
+        self._latest_recv_ns = 0  # 최신 프레임을 만든 시각 (time.monotonic_ns)
         self._lock = threading.Lock()  # _latest / _latest_id 보호
+        self._grab_lock = threading.Lock()  # grab() 동시 호출 방지 (난수 생성기 공유)
+        self.stream_error: str | None = None  # 스트림이 멈춘 이유 (실제 Camera 와 같은 형식). 정상이면 None
 
     def open(self) -> None:
         """이미지 폴더 모드면 파일 목록을 읽고, 아니면 보드가 있는지 확인한다.
@@ -268,7 +298,7 @@ class FakeCamera:
         인자:
             x: ROI 왼쪽 위 x (px).
             y: ROI 왼쪽 위 y (px).
-            w: ROI 가로 크기 (무시).
+            w: ROI 가로 크기 (px).
             h: ROI 세로 크기 (px).
         """
         pass
@@ -280,7 +310,7 @@ class FakeCamera:
             {model, serial, ip, device_class='fake', width, height, source}.
         """
         d = self.device
-        return {"model": d.get("model") or "FakeCamera", "serial": d.get("serial") or "FAKE0001",
+        return {"model": d.get("model") or "FakeCamera", "serial": d.get("serial") or "FAKE-0001",
                 "ip": d.get("ip"), "device_class": "fake",
                 "width": self.profile.sensor.width, "height": self.profile.sensor.height,
                 "source": str(self.image_dir) if self.image_dir else "synthetic"}
@@ -300,42 +330,61 @@ class FakeCamera:
             timeout_ms: 쓰지 않음 (Camera 와 인터페이스를 맞추기 위한 인자).
 
         반환:
-            (H, W) uint8 이미지.
+            (H, W) uint8 흑백 또는 (H, W, 3) uint8 BGR (프로파일 pixel_format 이 컬러일 때).
 
         예외:
             CameraNotOpenError: open() 전. GrabError: 이미지 파일을 읽지 못했을 때.
         """
         if not self._open:
             raise CameraNotOpenError("카메라가 열려 있지 않습니다.")
+        with self._grab_lock:
+            return self._grab_unlocked()
+
+    def _grab_unlocked(self) -> np.ndarray:
+        """grab() 본체 (잠금은 grab 이 잡는다).
+
+        반환:
+            (H, W) uint8 흑백 또는 (H, W, 3) uint8 BGR 이미지.
+
+        예외:
+            GrabError: 이미지 파일을 읽지 못했을 때.
+        """
         if self.image_dir:
             p = self._files[self._idx % len(self._files)]
             self._idx += 1
-            img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+            color = self.profile.is_color
+            img = cv2.imread(str(p), cv2.IMREAD_COLOR if color else cv2.IMREAD_GRAYSCALE)
             if img is None:
                 raise GrabError(f"이미지를 읽지 못했습니다: {p}")
             return img
         pose = self.pose_provider() if self.pose_provider else None
         if pose is None and self.pose_provider is not None:
-            return np.full((self.profile.sensor.height, self.profile.sensor.width), 90, np.uint8)
+            return blank_frame(self.profile.image_size, self.profile.is_color)
         rvec, tvec = pose if pose is not None else random_pose(
             self.board, self.true_K, self.profile.image_size, self.rng)
         return render_board_view(self.board, self.true_K, rvec, tvec, self.profile.image_size,
-                                 dist=self.true_dist, rng=self.rng)
+                                 dist=self.true_dist, rng=self.rng, color=self.profile.is_color)
 
     def start_stream(self) -> None:
         """frame_rate 간격으로 grab() 을 반복하는 스트림 스레드를 시작한다."""
         if self._stream_thread is not None:
             return
         self._stream_stop.clear()
+        self.stream_error = None
         period = 1.0 / max(self.profile.acquisition.frame_rate, 0.1)
 
         def run():
-            """스트림 스레드 본체: 만든 프레임을 최신 프레임으로 보관한다."""
+            """스트림 스레드 본체: 만든 프레임을 최신 프레임으로 보관한다. 만들기에 실패하면 stream_error 를 남기고 끝낸다."""
             while not self._stream_stop.is_set():
-                img = self.grab()
+                try:
+                    img = self.grab()
+                except Exception as e:
+                    self.stream_error = f"가상 카메라 영상 생성 실패: {e}"
+                    return
                 with self._lock:
                     self._latest = img
                     self._latest_id += 1
+                    self._latest_recv_ns = time.monotonic_ns()
                 time.sleep(period)
 
         self._stream_thread = threading.Thread(target=run, daemon=True)
@@ -357,3 +406,12 @@ class FakeCamera:
         """
         with self._lock:
             return self._latest_id, self._latest
+
+    def latest_frame_meta(self) -> tuple[int, np.ndarray | None, int, int]:
+        """최신 프레임과 시각 정보 (실제 Camera 와 같은 형식, 카메라 타임스탬프는 0).
+
+        반환:
+            (프레임 번호, 이미지, 만든 시각 ns, 0). 아직 없으면 (0, None, 0, 0).
+        """
+        with self._lock:
+            return self._latest_id, self._latest, self._latest_recv_ns, 0

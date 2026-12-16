@@ -8,3 +8,5 @@ data/
 Dockerfile
 docker-compose.yml
 .dockerignore
+docs/WORK_REPORT_2026-12-14.md
+docs/DESIGN_DECISIONS.md

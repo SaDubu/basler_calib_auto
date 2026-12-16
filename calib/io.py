@@ -12,7 +12,7 @@ import json
 import os
 import stat
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -67,10 +67,76 @@ def _jsonable(o: Any):
     raise TypeError(type(o))
 
 
+def new_version_dir(results_root: str | Path, key: str) -> tuple[Path, str]:
+    """결과 최상위 폴더 아래 key 폴더에 새 버전 폴더(날짜_시간)를 만든다. 같은 이름이 있으면 _2, _3 ... 을 붙인다.
+
+    인자:
+        results_root: 결과 최상위 폴더 (보통 data/results).
+        key: 결과 묶음 이름 (모노는 카메라 시리얼, 스테레오는 리그 이름).
+
+    반환:
+        (새 버전 폴더 경로, 시각 문자열 'YYYYmmdd_HHMMSS').
+    """
+    ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = Path(results_root) / str(key)
+    out = base / ts
+    n = 1
+    while out.exists():
+        n += 1
+        out = base / f"{ts}_{n}"
+    out.mkdir(parents=True)
+    return out, ts
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
+    """dict 를 보기 좋은 UTF-8 JSON 파일로 쓴다 (numpy 값도 변환).
+
+    인자:
+        path: 쓸 파일 경로.
+        data: 쓸 내용.
+    """
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=_jsonable), encoding="utf-8")
+
+
+def seal_version(out: Path) -> None:
+    """버전 폴더를 '확정'한다: 모든 파일의 SHA-256 을 manifest.json 에 쓰고, 파일을 읽기 전용으로 바꾼다.
+    이후 파일이 바뀌면 verify_result 가 감지한다. (모노·스테레오 결과 공용)
+
+    인자:
+        out: 버전 폴더 경로 (파일을 모두 쓴 뒤에 부른다).
+    """
+    hashes = {p.name: _sha256(p) for p in sorted(out.iterdir()) if p.is_file()}
+    (out / MANIFEST_FILE).write_text(json.dumps({"sha256": hashes}, indent=2), encoding="utf-8")
+    for p in out.iterdir():
+        if p.is_file():
+            os.chmod(p, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+
+
+def save_version(results_root: str | Path, key: str, write_fn: Callable[[Path, str], None]) -> Path:
+    """새 버전 폴더를 만들고, write_fn 으로 내용을 쓴 다음, 해시 기록 + 읽기 전용으로 확정한다.
+    결과를 덮어쓰지 않고 손으로 고칠 수 없게 하는 규칙을 모노·스테레오가 함께 쓰기 위한 함수.
+
+    인자:
+        results_root: 결과 최상위 폴더.
+        key: 결과 묶음 이름 (모노는 카메라 시리얼, 스테레오는 리그 이름).
+        write_fn: write_fn(버전 폴더, 시각 문자열) 형태로 불러 결과 파일들을 쓰는 함수.
+
+    반환:
+        새로 만든 버전 폴더 경로.
+
+    사용 예:
+        out = save_version('data/results', 'SN1', lambda d, ts: (d / 'a.txt').write_text('x'))
+    """
+    out, ts = new_version_dir(results_root, key)
+    write_fn(out, ts)
+    seal_version(out)
+    return out
+
+
 def save_result(result: CalibrationResult, results_root: str | Path, camera_serial: str,
                 meta: dict[str, Any] | None = None, extra_report: dict[str, Any] | None = None,
                 files: dict[str, bytes] | None = None) -> Path:
-    """결과를 새 버전 폴더에 저장하고 그 경로를 반환한다.
+    """모노 결과를 새 버전 폴더에 저장하고 그 경로를 반환한다 (저장 규칙은 save_version).
 
     인자:
         result: 저장할 캘리브레이션 결과.
@@ -86,45 +152,35 @@ def save_result(result: CalibrationResult, results_root: str | Path, camera_seri
     사용 예:
         out = save_result(res, 'data/results', 'TEMP-0001', meta={'passed': True})
     """
-    ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    base = Path(results_root) / str(camera_serial)
-    out = base / ts
-    n = 1
-    while out.exists():
-        n += 1
-        out = base / f"{ts}_{n}"
-    out.mkdir(parents=True)
+    def write(out: Path, ts: str) -> None:
+        """calibration.yaml, report.json, 추가 파일을 쓴다.
 
-    fs = cv2.FileStorage(str(out / RESULT_FILE), cv2.FILE_STORAGE_WRITE)
-    fs.write("calibration_time", ts)
-    fs.write("camera_serial", str(camera_serial))
-    fs.write("image_width", int(result.image_size[0]))
-    fs.write("image_height", int(result.image_size[1]))
-    fs.write("camera_matrix", result.camera_matrix)
-    fs.write("distortion_coefficients", result.dist_coeffs)
-    fs.write("rms_reprojection_error", float(result.rms))
-    fs.write("n_images", len(result.image_names))
-    fs.release()
+        인자:
+            out: 버전 폴더.
+            ts: 시각 문자열.
+        """
+        fs = cv2.FileStorage(str(out / RESULT_FILE), cv2.FILE_STORAGE_WRITE)
+        fs.write("calibration_time", ts)
+        fs.write("camera_serial", str(camera_serial))
+        fs.write("image_width", int(result.image_size[0]))
+        fs.write("image_height", int(result.image_size[1]))
+        fs.write("camera_matrix", result.camera_matrix)
+        fs.write("distortion_coefficients", result.dist_coeffs)
+        fs.write("rms_reprojection_error", float(result.rms))
+        fs.write("n_images", len(result.image_names))
+        fs.release()
+        write_json(out / REPORT_FILE, {
+            "version": out.name,
+            "camera_serial": str(camera_serial),
+            "summary": result.summary(),
+            "images": result.image_names,
+            "meta": meta or {},
+            **(extra_report or {}),
+        })
+        for name, data in (files or {}).items():
+            (out / name).write_bytes(data)
 
-    report = {
-        "version": out.name,
-        "camera_serial": str(camera_serial),
-        "summary": result.summary(),
-        "images": result.image_names,
-        "meta": meta or {},
-        **(extra_report or {}),
-    }
-    (out / REPORT_FILE).write_text(json.dumps(report, ensure_ascii=False, indent=2,
-                                              default=_jsonable), encoding="utf-8")
-    for name, data in (files or {}).items():
-        (out / name).write_bytes(data)
-
-    hashes = {p.name: _sha256(p) for p in sorted(out.iterdir()) if p.is_file()}
-    (out / MANIFEST_FILE).write_text(json.dumps({"sha256": hashes}, indent=2), encoding="utf-8")
-    for p in out.iterdir():
-        if p.is_file():
-            os.chmod(p, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
-    return out
+    return save_version(results_root, camera_serial, write)
 
 
 def verify_result(path: str | Path) -> None:

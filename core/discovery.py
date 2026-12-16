@@ -69,6 +69,19 @@ def placeholder_devices(config_dir: Path = CONFIG_DIR) -> list[dict[str, Any]]:
     return out
 
 
+def practice_device() -> dict[str, Any]:
+    """--fake 모드의 기본 연습용 카메라 항목 (FAKE-0001).
+
+    반환:
+        장치 dict (placeholder=True).
+    """
+    return {
+        "id": _device_id(SOURCE_PLACEHOLDER, PRACTICE_CAMERA["serial"]),
+        "source": SOURCE_PLACEHOLDER, "model": None, "serial": PRACTICE_CAMERA["serial"],
+        "ip": None, "name": PRACTICE_CAMERA["name"], "profile": None, "placeholder": True,
+    }
+
+
 def _guess_profile(model: str | None, config_dir: Path) -> str | None:
     """모델명이 일치하는 카메라 프로파일 이름.
 
@@ -95,7 +108,13 @@ def discover_cameras(include_placeholders: bool = True, include_pylon: bool = Tr
                      config_dir: Path = CONFIG_DIR) -> dict[str, Any]:
     """카메라 목록. pylon 검색이 실패해도 임시 목록은 돌려준다.
 
-    반환: {"devices": [...], "pylon_error": str | None}
+    인자:
+        include_placeholders: True 면 app.yaml 의 임시 항목(+ --fake 연습용 카메라)도 넣는다.
+        include_pylon: True 면 pylon 으로 실제 카메라를 찾는다 (--fake 모드는 False).
+        config_dir: 설정 폴더 경로 (기본: 프로젝트의 config/). 테스트에서는 복사본 폴더를 넘긴다.
+
+    반환:
+        {"devices": [장치 dict ...], "pylon_error": 검색 실패 이유 또는 None}.
     """
     devices: list[dict[str, Any]] = []
     err = None
@@ -115,20 +134,18 @@ def discover_cameras(include_placeholders: bool = True, include_pylon: bool = Tr
         devices += placeholder_devices(config_dir)
         if not include_pylon and not devices:
             # 카메라 없이 연습하는 모드인데 임시 목록이 비어 있으면 기본 연습용 카메라 하나를 보여준다
-            devices.append({
-                "id": _device_id(SOURCE_PLACEHOLDER, PRACTICE_CAMERA["serial"]),
-                "source": SOURCE_PLACEHOLDER, "model": None, "serial": PRACTICE_CAMERA["serial"],
-                "ip": None, "name": PRACTICE_CAMERA["name"], "profile": None, "placeholder": True,
-            })
+            devices.append(practice_device())
     return {"devices": devices, "pylon_error": err}
 
 
-def find_device(device_id: str, config_dir: Path = CONFIG_DIR) -> dict[str, Any]:
-    """장치 ID 로 목록에서 장치를 찾는다 (없으면 CameraNotFoundError).
+def find_device(device_id: str, config_dir: Path = CONFIG_DIR,
+                include_pylon: bool = True) -> dict[str, Any]:
+    """장치 ID 로 목록에서 장치를 찾는다 (없으면 CameraNotFoundError). 연습용 카메라(FAKE-0001)도 찾는다.
 
     인자:
-        device_id: 장치 ID (예: 'placeholder:TEMP-0001', 'pylon:24123456').
+        device_id: 장치 ID (예: 'placeholder:TEMP-0001', 'pylon:24123456', 'placeholder:FAKE-0001').
         config_dir: 설정 폴더 경로 (기본: 프로젝트의 config/). 테스트에서는 복사본 폴더를 넘긴다.
+        include_pylon: False 면 pylon 검색을 하지 않는다 (--fake 모드).
 
     반환:
         장치 dict.
@@ -136,7 +153,9 @@ def find_device(device_id: str, config_dir: Path = CONFIG_DIR) -> dict[str, Any]
     예외:
         CameraNotFoundError: 목록에 없을 때.
     """
-    for d in discover_cameras(config_dir=config_dir)["devices"]:
+    if device_id == practice_device()["id"]:
+        return practice_device()
+    for d in discover_cameras(include_pylon=include_pylon, config_dir=config_dir)["devices"]:
         if d["id"] == device_id:
             return d
     raise CameraNotFoundError(f"목록에 없는 카메라입니다: {device_id}")

@@ -140,3 +140,63 @@ def test_guide_size_follows_working_distance():
     w_far, z_far = front_width(1500)
     assert w_near > w_far * 1.5
     assert abs(z_far - 1500) < 100
+
+
+def test_too_close_distance_is_rejected_not_silently_moved():
+    """최소 거리보다 가까우면 가이드가 조용히 다른 거리로 바뀌지 않고 오류가 나며, 최소 거리에서는 그 거리 그대로 만들어지는지."""
+    from calib.guide import min_working_distance
+    prof, board = load_profile(), load_board()
+    K = prof.approx_camera_matrix()
+    d_min = min_working_distance(board, K, prof.image_size)
+    assert 400 < d_min < 800                       # 12 mm 렌즈, 9x6/25 mm 보드 → 약 58 cm
+    with pytest.raises(ValueError):
+        generate_targets(board, K, prof.image_size, distance_mm=d_min - 5)
+    ts = generate_targets(board, K, prof.image_size, distance_mm=d_min)
+    c3 = np.array([(board.inner_cols - 1) * board.square_mm / 2,
+                   (board.inner_rows - 1) * board.square_mm / 2, 0.0])
+    import cv2
+    for t in ts:                                  # 모든 목표의 보드 중심 z 가 입력한 거리 그대로
+        center = cv2.Rodrigues(np.asarray(t.rvec, float))[0] @ c3 + t.tvec
+        assert center[2] == pytest.approx(d_min, abs=1e-6)
+
+
+def test_auto_calibrate_again_after_recapture(small, tmp_path):
+    """재촬영으로 장수가 그대로여도 새 사진이 들어오면 자동 계산을 다시 하는지 (장수가 아닌 저장 횟수로 판단)."""
+    prof, board, cfg = small
+    cfg = copy.deepcopy(cfg)
+    cfg["capture"].update(target_images=1, min_images=1)
+    s = GuidedSession(prof, board, cfg, tmp_path)
+    t = s.current
+    img = render_board_view(board, s.K, t.rvec, t.tvec, prof.image_size, noise=0)
+    assert s.capture(img)
+    assert s.should_auto_calibrate()
+    s.mark_auto_calibrated()
+    assert not s.should_auto_calibrate()           # 같은 사진으로 두 번 계산하지 않음
+    t.done, t.recapture = False, True              # 계산 결과 이 목표를 다시 찍으라고 나옴
+    s._advance()
+    assert s.current is t and not s.should_auto_calibrate()
+    assert s.capture(img) and s.n_captured == 1    # 재촬영: 장수는 그대로
+    assert s.should_auto_calibrate()
+
+
+def test_render_mirror_flips_picture_and_hint_arrows(small, tmp_path):
+    """좌우 반전 표시: 그림은 거울상이 되고, 안내 화살표(←→)는 보이는 방향으로 바뀐다. 판정 자체는 그대로."""
+    from app.guided import flip_hint_arrows, render
+    prof, board, cfg = small
+    s = GuidedSession(prof, board, cfg, tmp_path)
+    right = next(t for t in s.targets if t.pose == "front" and t.pos == (2, 1))
+    left = next(t for t in s.targets if t.pose == "front" and t.pos == (0, 1))
+    s.current = right
+    img = render_board_view(board, s.K, left.rvec, left.tvec, prof.image_size, noise=0)
+    st = s.feed(img, now=0)
+    assert st.hints[0].startswith("→")                      # 판정은 원본 기준 그대로
+    assert flip_hint_arrows(st.hints[0]).startswith("←")
+    plain = render(img, st, s, 0.5)
+    mir = render(img, st, s, 0.5, mirror=True)
+    assert plain.shape == mir.shape
+    # 글자·HUD 가 없는 가운데 띠는 좌우 대칭이어야 한다 (점선의 시작 위치 차이로 생기는 몇 픽셀만 허용)
+    H, W = plain.shape[:2]
+    band = (slice(int(H * 0.45), int(H * 0.55)), slice(W // 4, 3 * W // 4))
+    diff = np.any(plain[band][:, ::-1] != mir[band], axis=2).mean()
+    assert diff < 0.03
+    assert not np.array_equal(plain, mir)

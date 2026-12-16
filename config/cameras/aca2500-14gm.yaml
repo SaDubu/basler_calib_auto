@@ -14,14 +14,14 @@ sensor:
   width: 2592                # 가로 해상도 (px)
   height: 1944               # 세로 해상도 (px)
   pixel_size_um: 2.2         # 픽셀 크기 (µm). 가이드용 근사 카메라 행렬 계산에 사용
-  shutter: rolling           # rolling / global. rolling 이면 정지 확인 기준을 엄격하게 적용
+  shutter: rolling           # rolling / global (참고용 기록). 정지 판정 기준은 셔터와 무관하게 calibration.yaml 의 capture 값을 쓴다
 
 lens:
   # 렌즈 표기값. 렌즈를 바꾸면 수정할 것. (C-mount 렌즈는 카메라와 별개)
   focal_length_mm: 12.0      # 렌즈 공칭 초점거리 (mm). 가이드/기울기 추정용 근사값(fx ≈ 5455 px)에만 사용
 
 acquisition:
-  pixel_format: Mono8        # Mono8 / Mono12 (캘리브레이션은 Mono8 로 충분)
+  pixel_format: Mono8        # 흑백 카메라: Mono8 / Mono12 (캘리브레이션은 Mono8 로 충분). 컬러 카메라는 BayerRG8 등
   exposure_us: 5000          # 노출 시간 (µs). 손으로 들고 찍을 때는 5 ms 이하 권장
   gain_db: 0.0               # 게인 (dB). 이 모델은 GainRaw 를 쓰므로 근사 변환해서 적용
   frame_rate: 10.0           # 프레임 속도 (fps). 최대 약 14 fps (5MP, Mono8)

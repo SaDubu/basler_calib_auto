@@ -1,0 +1,33 @@
+# 스테레오 리그 설정: MAVS Lite (3D 스캐너)
+# 사양 출처: 3D_카메라 CAL제원_사양변경.pdf, MAVS PoC 개발 계획서 (2026-05). 자세한 내용은 docs/STEREO_PLAN.md §A.
+# 카메라 모델: a2A2048-37gcBAS (컬러) 2대로 확정 (2026-12-14). 센서(IMX900, 2.25 µm)와 렌즈(6 mm)는 2026-12-15 에 확정했고, 값은 카메라 프로파일 파일에 있다 (해상도만 실물 확인 전).
+#
+# 이 파일은 사람이 수정하는 "설정"이다. 캘리브레이션 결과(R, T 등)는 여기에 넣지 않는다.
+# 결과는 캘리브레이션 실행으로만 data/results_stereo/<리그 이름>/ 아래에 생성된다.
+# 간격·각도는 가이드를 그리고 코너 순서를 확인하는 데만 쓰는 근사값이다 (정확할 필요 없음).
+
+rig:
+  name: mavs_lite
+  cameras:                          # 역할별 카메라. 실제 리그에서는 시리얼을 꼭 적는다 (좌우 바뀜 방지)
+    - {role: left,  profile: a2a2048-37gcbas, serial: null}   # 왼쪽 = 결과의 기준 좌표계
+    - {role: right, profile: a2a2048-37gcbas, serial: null}
+  nominal_baseline_mm: 387          # 두 카메라 간격 (mm). 문서 그림 기준
+  nominal_toe_in_deg: 8             # 카메라마다 안쪽으로 모은 각도 (°). 문서 그림에서 추정 (11.4° / 27.4° 경계각)
+  working_range_mm: [747, 1222]     # 측정 공간 깊이 범위 [가까움, 멂] (mm). 가이드 거리를 이 안에서 만든다
+
+sync:
+  mode: software                    # software / action / hardware  (처음에는 software. 배선·선 이름을 확인한 뒤 hardware 로)
+                                    #   software: 배선 없음, 정지 물체 캘리브레이션에는 충분
+                                    #   hardware: 왼쪽 카메라 출력선 → 오른쪽 카메라 입력선 (배선 1개)
+                                    #   action  : 이더넷 액션 커맨드 (카메라 지원 필요)
+  trigger_hz: 5                     # hardware/action 모드에서 PC 가 트리거를 보내는 주기 (Hz)
+  max_pair_dt_ms: 30                # 짝으로 인정하는 최대 수신 시각 차 (ms). software 모드면 프레임 간격의 절반 정도
+  hardware:
+    master: left                    # PC 가 소프트웨어 트리거를 보내는 카메라
+    master_output_line: Line2       # 주 카메라 출력선 (ace 2: Line2/Line3 이 GPIO). 노출 중 신호(ExposureActive)를 내보냄
+    slave_input_line: Line1         # 보조 카메라 입력선 (ace 2: Line1 = 광절연 입력)
+  action:
+    device_key: 1
+    group_key: 1
+    group_mask: 0xFFFFFFFF
+    broadcast: 192.168.10.255       # 카메라 서브넷의 브로드캐스트 주소

@@ -3,6 +3,7 @@
 
 active_camera: aca2500-14gm     # config/cameras/<이름>.yaml
 active_board: checker_default   # config/boards/<이름>.yaml
+active_rig: mavs_lite           # config/rigs/<이름>.yaml (스테레오 리그)
 data_dir: data                  # 캡처 이미지·결과 저장 위치 (프로젝트 폴더 기준 상대 경로)
 
 # 웹 서버 (python -m app.cli serve)

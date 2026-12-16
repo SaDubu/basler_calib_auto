@@ -201,3 +201,73 @@ def test_practice_camera_when_no_placeholders(tmp_path):
     shutil.copytree(CONFIG_DIR, d)
     devs = discover_cameras(include_pylon=False, config_dir=d)["devices"]
     assert [x["id"] for x in devs] == ["placeholder:FAKE-0001"]
+
+
+def test_too_close_distance_gives_clear_400(client):
+    """최소 거리보다 가까운 거리는 500 이 아니라 최소 거리를 알려주는 400 오류가 되는지."""
+    wait_for(lambda: client.svc.cam is not None)
+    st = client.get("/api/session/status").json()
+    d_min = st["min_distance_mm"]
+    assert d_min and 400 < d_min < 800
+    r = client.post("/api/session/start", json={"distance_mm": 150})
+    assert r.status_code == 400 and "cm" in r.json()["detail"]
+    assert client.post("/api/session/start", json={"distance_mm": d_min + 10}).status_code == 200
+    assert client.post("/api/session/distance", json={"distance_mm": d_min - 50}).status_code == 400
+
+
+def test_camera_lost_then_auto_reconnect(client, monkeypatch):
+    """스트림이 끊기면 '연결 끊김'으로 표시하고, 같은 카메라에 자동으로 다시 연결하는지."""
+    import app.service as service_mod
+    monkeypatch.setattr(service_mod, "RECONNECT_INTERVAL_S", 0.3)
+    svc = client.svc
+    old = wait_for(lambda: svc.cam)
+    old.stream_error = "테스트: 케이블 빠짐"
+    wait_for(lambda: svc.cam is None or svc.cam is not old, timeout=10)
+    new = wait_for(lambda: svc.cam if svc.cam is not None and svc.cam is not old else None, timeout=20)
+    assert new.is_open and svc.device["id"] == "placeholder:TEMP-0001"
+    # 사용자가 '연결 끊기' 하면 자동 재연결하지 않는다
+    client.post("/api/camera/disconnect")
+    time.sleep(1.0)
+    assert svc.cam is None
+
+
+def test_failed_open_releases_camera(client, monkeypatch):
+    """열기는 됐는데 스트림 시작에서 실패하면 카메라를 닫아서 점유를 풀어 주는지."""
+    from core import FakeCamera
+    closed = []
+    monkeypatch.setattr(FakeCamera, "start_stream", lambda self: (_ for _ in ()).throw(RuntimeError("boom")))
+    orig_close = FakeCamera.close
+    monkeypatch.setattr(FakeCamera, "close", lambda self: (closed.append(self), orig_close(self)))
+    r = client.post("/api/camera/connect", json={"device_id": "placeholder:TEMP-0002"})
+    assert r.status_code == 400 and "boom" in r.json()["detail"]
+    assert closed and not closed[-1].is_open
+
+
+def test_switch_camera_asks_before_dropping_stopped_session(client):
+    """중지된 세션에 계산하지 않은 사진이 있으면 카메라를 바꾸기 전에 확인(409)을 받는지."""
+    wait_for(lambda: client.svc.cam is not None)
+    client.post("/api/session/start", json={"distance_mm": 1000})
+    client.post("/api/session/stop")
+    client.svc.session.captures.append({"name": "img_001_x.png", "target_id": 0, "corners": None})
+    r = client.post("/api/camera/connect", json={"device_id": "placeholder:TEMP-0002"})
+    assert r.status_code == 409 and "calibrate" in r.json()["detail"]
+    assert client.svc.session is not None
+    r = client.post("/api/camera/connect", json={"device_id": "placeholder:TEMP-0002", "force": True})
+    assert r.status_code == 200 and client.svc.session is None
+
+
+def test_find_device_practice_camera(tmp_path):
+    """find_device 가 --fake 연습용 카메라(FAKE-0001)도 찾는지."""
+    from core import find_device
+    d = find_device("placeholder:FAKE-0001", include_pylon=False)
+    assert d["serial"] == "FAKE-0001" and d["placeholder"]
+
+
+def test_display_mirror_toggle_only_changes_display(client):
+    """좌우 반전 토글: 상태에 반영되고 영상 크기는 같으며, 끄면 원래대로."""
+    c = client
+    assert c.get("/api/session/status").json()["display_mirror"] is False
+    assert c.post("/api/display/mirror", json={"mirror": True}).json() == {"display_mirror": True}
+    assert c.get("/api/session/status").json()["display_mirror"] is True
+    wait_for(lambda: c.get("/api/frame.jpg").status_code == 200)
+    assert c.post("/api/display/mirror", json={"mirror": False}).json() == {"display_mirror": False}
