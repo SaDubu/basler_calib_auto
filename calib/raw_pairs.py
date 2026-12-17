@@ -6,7 +6,7 @@ MAVS 3D 복원(별도 프로그램)이 읽는 입력을 만든다. 이 모듈은
 폴더 구조 (기본 최상위 폴더: data/mavs_data, app.yaml 의 pairs_dir 또는 --out 으로 변경):
     <루트>/sessions/<장면>/            left_on.png right_on.png left_off.png right_off.png ... capture.yaml
     <루트>/empty_table/<장면>/         left_00.png right_00.png ... capture.yaml        (빈 작업대 기준)
-    <루트>/calibration/<리그>_<버전>/  stereo.yaml report.json manifest.json (사용한 보정의 사본)
+    <루트>/calibration/<리그>_<버전>/  stereo.yaml left.yaml right.yaml report.json manifest.json (사용한 보정의 사본)
 
 규칙:
 - 원본은 축소·크롭·왜곡 보정 없이 받은 그대로 PNG(무손실)로 저장하고, 저장 후 읽기 전용으로 바꾼다.
@@ -19,8 +19,8 @@ import datetime as _dt
 import hashlib
 import os
 import re
-import shutil
 import stat
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -139,7 +139,7 @@ def calibration_reference(results_root: str | Path, rig_name: str, version: str 
 
 
 def _copy_calibration(root: Path, cal: dict) -> str:
-    """사용한 보정 결과를 <루트>/calibration/<id>/ 에 복사한다 (이미 있으면 그대로 둔다).
+    """사용한 보정 결과를 <루트>/calibration/<id>/ 에 복사한다. 기존 사본은 일치할 때만 누락분을 채운다.
 
     인자:
         root: 원본 쌍 최상위 폴더.
@@ -149,16 +149,27 @@ def _copy_calibration(root: Path, cal: dict) -> str:
         루트 기준 상대 경로 (슬래시 구분).
     """
     dest = root / "calibration" / cal["calibration_id"]
-    if not dest.exists():
-        tmp = dest.with_name(dest.name + ".tmp")
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
-        for name in ("stereo.yaml", "report.json", MANIFEST_FILE):
-            src = Path(cal["path"]) / name
-            if src.is_file():
-                shutil.copyfile(src, tmp / name)
-                os.chmod(tmp / name, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
-        tmp.rename(dest)
+    src = Path(cal["path"])
+    names = [n for n in ("stereo.yaml", "left.yaml", "right.yaml", "report.json", MANIFEST_FILE)
+             if (src / n).is_file()]
+    if dest.exists():
+        # 구버전은 좌우 단안 보정이 빠져 있다. 같은 ID에 다른 결과가 섞이면 쓰기 전에 중단한다.
+        for name in names:
+            if (dest / name).exists() and _sha256_file(dest / name) != _sha256_file(src / name):
+                raise ValueError(f"기존 보정 사본이 원본과 다릅니다: {dest / name}")
+        for name in names:
+            if not (dest / name).exists():
+                _write_new(dest / name, (src / name).read_bytes())
+        verify_result(dest)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
+            tmp = Path(staging) / "result"
+            tmp.mkdir()
+            for name in names:
+                _write_new(tmp / name, (src / name).read_bytes())
+            verify_result(tmp)
+            tmp.rename(dest)
     return f"calibration/{cal['calibration_id']}"
 
 
@@ -290,7 +301,6 @@ def save_raw_pair(root: str | Path, scene_id: str, pair, info: dict, *, rig_name
     root = Path(root)
     folder = root / KIND_DIRS[kind] / scene
     left_png, right_png = _encode_png(pair.left), _encode_png(pair.right)  # 잠금 밖에서 미리 인코딩
-    cal_dir = _copy_calibration(root, cal) if (cal and copy_calibration) else None
     serials = {r: (info.get(r) or {}).get("serial") for r in ("left", "right")}
     now = _dt.datetime.now().astimezone()
     with _lock:
@@ -299,6 +309,7 @@ def save_raw_pair(root: str | Path, scene_id: str, pair, info: dict, *, rig_name
         doc = yaml.safe_load(cap_path.read_text(encoding="utf-8")) if cap_path.is_file() else None
         if doc and (doc.get("image_size_px") != [w, h]):
             raise ValueError(f"이 장면의 영상 크기는 {doc.get('image_size_px')} 인데 지금 영상은 {[w, h]} 입니다. 장면 이름을 바꾸세요.")
+        cal_dir = _copy_calibration(root, cal) if (cal and copy_calibration) else None
         prior = (doc or {}).get("pairs") or []
         left_name, right_name = _next_names(folder, kind, state, prior)
         _write_new(folder / left_name, left_png)
