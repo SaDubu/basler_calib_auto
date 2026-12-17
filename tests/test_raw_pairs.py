@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import yaml
 
-from calib.io import save_version
+from calib.io import save_version, verify_result
 from calib.raw_pairs import (calibration_reference, list_raw_pairs, pair_file_path, save_raw_pair,
                              validate_name)
 from core.rig import FramePair
@@ -152,3 +152,33 @@ def test_cli_saves_on_and_off_pairs(tmp_path, cfgdir, monkeypatch):
     doc = yaml.safe_load((folder / "capture.yaml").read_text(encoding="utf-8"))
     assert [p["pattern_state"] for p in doc["pairs"]] == ["on", "off"] and doc["pairs"][0]["target_ids"] == ["a", "b"]
     assert doc["pairs"][0]["pair_id"] != doc["pairs"][1]["pair_id"]
+
+
+@pytest.mark.parametrize("existing", ["new", "partial", "conflict"])
+def test_stereo_copy_preserves_manifest(tmp_path, existing):
+    """신규 사본과 예전 불완전 사본을 검증하고, 서로 다른 보정의 혼합을 막는다."""
+    results = tmp_path / "results"
+
+    def write_files(folder, timestamp):
+        for name in ("stereo.yaml", "report.json", "left.yaml", "right.yaml"):
+            (folder / name).write_text(name, encoding="utf-8")
+
+    version = save_version(results, "rig", write_files)
+    dest = tmp_path / "calibration" / f"rig_{version.name}"
+    if existing != "new":
+        dest.mkdir(parents=True)
+        for name in ("stereo.yaml", "report.json", "manifest.json"):
+            (dest / name).write_bytes((version / name).read_bytes())
+    if existing == "conflict":
+        (dest / "stereo.yaml").write_bytes(b"other")
+        with pytest.raises(ValueError, match="기존 보정 사본"):
+            save_raw_pair(tmp_path, "scene", make_pair(), INFO, rig_name="rig", results_root=results)
+        assert (dest / "stereo.yaml").read_bytes() == b"other"
+        assert not (dest / "left.yaml").exists()
+        assert not (tmp_path / "sessions/scene/left_on.png").exists()
+        return
+    save_raw_pair(tmp_path, "scene", make_pair(), INFO, rig_name="rig", results_root=results)
+    verify_result(dest)
+    for name in ("left.yaml", "right.yaml"):
+        assert (dest / name).read_bytes() == (version / name).read_bytes()
+        assert not (dest / name).stat().st_mode & stat.S_IWUSR
