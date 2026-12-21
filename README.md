@@ -29,7 +29,8 @@ calib/           캘리브레이션 알고리즘 (검출, 계산, 이상치 제�
                  화면 판정 view_check.py 는 모노·스테레오 공용, 스테레오는 stereo*.py
 app/cli.py       명령줄 도구 (스테레오 명령은 app/stereo_cli.py)
 app/server.py    웹 서버 (FastAPI): API 경로
-app/service.py   웹 서버의 중심: 카메라 단독 점유, 프레임 처리 스레드, 세션/결과 관리
+app/service.py   웹 서버의 중심: 카메라 단독 점유, 프레임 처리 스레드, 결과·프로파일 조회
+app/session_controller.py  모노 가이드 촬영 세션 (시작·중지·다시 찍기·계산·저장), app/errors.py 웹 오류 종류
 app/multiview_*.py  멀티 뷰 (카메라 최대 8대 격자 화면), 격자 합성은 app/grid.py
 app/device_modes.py 모노·스테레오·멀티 뷰 사이 카메라 점유 전환
 app/camera_hub.py   카메라 한 대 연결·끊김·자동 재연결 (모노 서비스가 사용)
