@@ -39,6 +39,21 @@ class CaptureBody(BaseModel):
     indexes: list[int] | None = None  # 저장할 칸 (None = 정상인 칸 모두)
 
 
+class RunBody(BaseModel):
+    """요청 본문: 칸 하나의 실행 방식 (빠진 항목은 지금 값 그대로)."""
+    mode: str | None = None  # continuous / interval / manual / hardware
+    fps: float | None = None  # 연속 모드 fps (0 = 자동)
+    interval_s: float | None = None  # 주기 촬영 간격 (초)
+    delay_s: float | None = None  # 실행 뒤 시작까지 기다릴 시간 (초)
+    line: str | None = None  # 외부 신호 입력선 (Line1 ...)
+    autosave: bool | None = None  # 찍힌 장마다 데이터셋에 저장
+
+
+class IndexesBody(BaseModel):
+    """요청 본문: 칸 번호 목록 (None = 모든 칸)."""
+    indexes: list[int] | None = None  # 칸 번호 (0 부터)
+
+
 class ForceBody(BaseModel):
     """요청 본문: {force} (멀티 뷰 끊기는 확인이 필요 없지만 다른 모드와 같은 형식)."""
     force: bool = False  # 쓰지 않음
@@ -139,6 +154,79 @@ def multiview_router(multi, arbiter) -> APIRouter:
         """
         with arbiter.lock:
             return call_service(multi.reopen, index, body.profile if body else None)
+
+    @router.post("/api/multi/cameras/{index}/run")
+    def set_run(index: int, body: RunBody):
+        """칸 하나의 실행 방식을 바꾼다 (연속/주기/수동/외부 신호, fps, 간격, 시작 지연, 자동 저장).
+
+        인자:
+            index: 칸 번호.
+            body: 요청 본문.
+
+        반환:
+            status().
+        """
+        return call_service(multi.set_run, index, body.model_dump(exclude_unset=True))
+
+    @router.post("/api/multi/cameras/{index}/start")
+    def start_one(index: int):
+        """칸 하나를 실행한다 (시작 지연이 있으면 그 뒤에 시작).
+
+        인자:
+            index: 칸 번호.
+
+        반환:
+            status().
+        """
+        return call_service(multi.start_slots, [index])
+
+    @router.post("/api/multi/cameras/{index}/stop")
+    def stop_one(index: int):
+        """칸 하나를 멈춘다 (다른 칸은 계속).
+
+        인자:
+            index: 칸 번호.
+
+        반환:
+            status().
+        """
+        return call_service(multi.stop_slots, [index])
+
+    @router.post("/api/multi/cameras/{index}/trigger")
+    def trigger(index: int):
+        """칸 하나에 지금 한 장 찍기 신호를 보낸다 (수동·주기 모드).
+
+        인자:
+            index: 칸 번호.
+
+        반환:
+            status().
+        """
+        return call_service(multi.trigger, index)
+
+    @router.post("/api/multi/start")
+    def start_all(body: IndexesBody | None = None):
+        """여러 칸을 실행한다 (칸마다 자기 시작 지연 뒤에 시작).
+
+        인자:
+            body: {indexes} (없으면 모든 칸).
+
+        반환:
+            status().
+        """
+        return call_service(multi.start_slots, body.indexes if body else None)
+
+    @router.post("/api/multi/stop")
+    def stop_all(body: IndexesBody | None = None):
+        """여러 칸을 멈춘다.
+
+        인자:
+            body: {indexes} (없으면 모든 칸).
+
+        반환:
+            status().
+        """
+        return call_service(multi.stop_slots, body.indexes if body else None)
 
     @router.post("/api/multi/capture")
     def capture(body: CaptureBody | None = None):

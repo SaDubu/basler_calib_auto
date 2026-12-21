@@ -216,3 +216,78 @@ def test_multiview_mode_switch(multi_client):
     assert r.status_code == 409 and "멀티 뷰" in r.json()["detail"]
     assert client.post("/api/camera/connect", json={"device_id": mono_dev, "force": True}).status_code == 200
     assert not multi.owns_devices()
+
+
+def test_multicamera_per_slot_run_control():
+    """칸마다 따로: 정지, 주기 촬영(시작 지연), 수동 한 장, 연속 fps, 잘못된 값 거부."""
+    from core import RunSettings
+    group = MultiCamera(practice_devices(4), max_fps=10,
+                        fake_kwargs_for=lambda i, d: {"board": load_board(), "seed": i})
+    with group:
+        group.start_stream()
+        group.stop_slot(0)                                                     # 1번만 정지
+        group.configure_slot(1, RunSettings(mode="interval", interval_s=0.2, delay_s=0.6))
+        group.configure_slot(2, RunSettings(mode="manual"))
+        group.configure_slot(3, RunSettings(mode="continuous", fps=4))
+        assert [s.state() for s in group.slots] == ["stopped", "waiting", "running", "running"]
+        assert group.slots[3].profile.acquisition.frame_rate == 4
+        with pytest.raises(CameraError):
+            group.trigger_slot(1)                                              # 시작 지연 중
+        with pytest.raises(CameraError):
+            group.trigger_slot(3)                                              # 연속 모드
+        time.sleep(0.4)
+        assert group.slots[1].triggers == 0                                    # 아직 시작 전
+        before = [s.latest_frame()[0] for s in group.slots]
+        time.sleep(0.9)
+        assert group.slots[1].state() == "running" and 3 <= group.slots[1].triggers <= 6
+        assert group.slots[2].latest_frame()[0] == before[2]                   # 수동: 누르기 전엔 그대로
+        group.trigger_slot(2)
+        time.sleep(0.3)
+        after = [s.latest_frame()[0] for s in group.slots]
+        assert after[0] == before[0]                                           # 정지한 칸은 그대로
+        assert after[2] == before[2] + 1                                       # 한 장만
+        assert after[3] > before[3]                                            # 연속은 계속
+        group.start_slot(0)
+        time.sleep(0.4)
+        assert group.slots[0].latest_frame()[0] > before[0]
+        for bad in (RunSettings(mode="what"), RunSettings(mode="interval", interval_s=0.001),
+                    RunSettings(mode="continuous", autosave=True), RunSettings(fps=500),
+                    RunSettings(mode="hardware", line="Line9"), RunSettings(delay_s=-1)):
+            with pytest.raises(CameraError):
+                group.configure_slot(0, bad)
+        assert group.slots[0].run.mode == "continuous"                         # 실패하면 그대로
+
+
+def test_multiview_run_api_and_autosave(tmp_path):
+    """웹 API 로 칸별 실행 방식·실행/정지·한 장 찍기, 찍힐 때마다 데이터셋에 자동 저장."""
+    from app.annotate_service import AnnotationService
+    mono = CalibService(fake=True, data_root=tmp_path, auto_connect=False)
+    multi = MultiViewService(fake=True, stream_width=640, max_fps=5, preview_fps=20)
+    ann = AnnotationService(dataset_dir=tmp_path / "ds")
+    with TestClient(create_app(mono, multiview_service=multi, annotation_service=ann)) as client:
+        ids = [d["id"] for d in practice_devices(2)]
+        st = client.post("/api/multi/connect", json={"device_ids": ids}).json()
+        assert [s["state"] for s in st["slots"]] == ["running", "running"]
+        assert len(st["tiles"]) == 2 and st["run_modes"]["interval"] == "주기 촬영"
+        assert 0 <= st["tiles"][1]["x"] < 1 and st["tiles"][1]["w"] < 0.5
+        r = client.post("/api/multi/cameras/1/run", json={"mode": "manual", "autosave": True, "delay_s": 0})
+        assert r.status_code == 200 and r.json()["slots"][1]["run"]["mode"] == "manual"
+        assert client.post("/api/multi/cameras/0/trigger").status_code == 400       # 연속 모드
+        assert client.post("/api/multi/cameras/0/run", json={"mode": "continuous", "autosave": True}).status_code == 400
+        for _ in range(2):
+            assert client.post("/api/multi/cameras/1/trigger").status_code == 200
+            time.sleep(0.4)
+        st = wait_multi(client, lambda s: s["slots"][1]["autosave_saved"] >= 2)
+        assert st["slots"][1]["triggers"] == 2
+        items = client.get("/api/annotate/items").json()["items"]
+        assert len(items) == 2 and all(i["camera"] == "FAKE-0002" for i in items)
+        cap = ann.dataset.load(items[0]["id"]).capture
+        assert cap["run_mode"] == "manual" and cap["note"] == "자동 저장"
+        st = client.post("/api/multi/cameras/0/stop").json()
+        assert st["slots"][0]["state"] == "stopped" and st["slots"][1]["state"] == "running"
+        st = client.post("/api/multi/stop", json={}).json()
+        assert all(s["state"] == "stopped" for s in st["slots"])
+        assert client.post("/api/multi/cameras/1/trigger").status_code == 400       # 정지 중
+        st = client.post("/api/multi/start", json={"indexes": [0]}).json()
+        assert [s["state"] for s in st["slots"]] == ["running", "stopped"]
+        assert client.post("/api/multi/cameras/5/start").status_code == 400

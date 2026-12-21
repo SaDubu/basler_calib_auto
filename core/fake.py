@@ -220,6 +220,8 @@ class FakeCamera(CameraBase):
         self._grab_lock = threading.Lock()  # grab() 동시 호출 방지 (난수 생성기 공유)
         self.reuse_same_pose = reuse_same_pose  # 같은 자세면 지난 영상을 다시 쓸지
         self._pose_cache: tuple[bytes, np.ndarray] | None = None  # (자세 바이트, 그린 영상)
+        self.trigger_source: str | None = None  # None = 연속(free run), 'Software' / 'Line1' 등 = 트리거 한 번에 한 장
+        self._trigger = threading.Event()  # 소프트웨어 트리거 신호
 
     def open(self) -> None:
         """이미지 폴더 모드면 파일 목록을 읽고, 아니면 보드가 있는지 확인한다.
@@ -371,16 +373,25 @@ class FakeCamera(CameraBase):
         self.stream_error = None
 
         def run():
-            """스트림 스레드 본체: 만든 프레임을 최신 프레임으로 보관한다. 만들기에 실패하면 stream_error 를 남기고 끝낸다."""
+            """스트림 스레드 본체: 만든 프레임을 최신 프레임으로 보관한다. 만들기에 실패하면 stream_error 를 남기고 끝낸다.
+            트리거 모드면 트리거가 올 때만 한 장 만든다 (외부 신호는 가상 카메라에 없으므로 오지 않는다).
+            """
             while not self._stream_stop.is_set():
+                if self.trigger_source is not None:
+                    if not self._trigger.wait(0.1):
+                        continue
+                    self._trigger.clear()
+                    if self._stream_stop.is_set():
+                        return
                 try:
                     img = self.grab()
                 except Exception as e:
                     self.stream_error = f"가상 카메라 영상 생성 실패: {e}"
                     return
                 self._frames.put(img, time.monotonic_ns())
-                # 매번 다시 읽어서 스트림 중 set_frame_rate 도 바로 반영된다
-                self._stream_stop.wait(1.0 / max(self.profile.acquisition.frame_rate, 0.1))
+                if self.trigger_source is None:
+                    # 매번 다시 읽어서 스트림 중 set_frame_rate 도 바로 반영된다
+                    self._stream_stop.wait(1.0 / max(self.profile.acquisition.frame_rate, 0.1))
 
         self._stream_thread = threading.Thread(target=run, daemon=True)
         self._stream_thread.start()
@@ -388,3 +399,31 @@ class FakeCamera(CameraBase):
     def stop_stream(self) -> None:
         """스트림 스레드를 멈춘다."""
         self._join_stream_thread()
+
+    # ------------------------------------------------------------------ 트리거 (실제 카메라 흉내)
+    def set_free_run(self) -> None:
+        """트리거를 끄고 frame_rate 대로 계속 만든다."""
+        self.trigger_source = None
+        self._trigger.clear()
+
+    def set_trigger(self, source: str, activation: str = "RisingEdge") -> None:  # noqa: ARG002
+        """트리거가 올 때만 한 장씩 만든다. 'Software' 는 software_trigger() 로, 외부 신호(Line*)는 가상 카메라에 없다.
+
+        인자:
+            source: 'Software' / 'Line1' 등.
+            activation: 쓰지 않음 (인터페이스 맞춤).
+        """
+        self.trigger_source = source
+        self._trigger.clear()
+
+    def software_trigger(self) -> None:
+        """소프트웨어 트리거 한 번 (스트림 중이면 한 장 만든다).
+
+        예외:
+            CameraNotOpenError: 열려 있지 않을 때. GrabError: 소프트웨어 트리거 모드가 아닐 때.
+        """
+        if not self._open:
+            raise CameraNotOpenError("카메라가 열려 있지 않습니다.")
+        if self.trigger_source != "Software":
+            raise GrabError("소프트웨어 트리거 모드가 아닙니다.")
+        self._trigger.set()

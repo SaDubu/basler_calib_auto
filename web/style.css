@@ -185,3 +185,20 @@ code { background: #2a2e34; padding: 1px 4px; border-radius: 4px; }
 .ann-attrs { display: grid; gap: 2px; }
 .ann-check { display: flex; gap: 6px; align-items: center; font-size: 13px; margin: 4px 0; }
 #tab-multi .text-input { margin-bottom: 4px; }
+/* 멀티 뷰: 칸별 제어 버튼 (격자 영상 위에 겹침) */
+.multi-video { position: relative; }
+.multi-overlay { position: absolute; inset: 0; pointer-events: none; }
+.multi-tile { position: absolute; }
+.multi-tile .bar { position: absolute; top: 4px; right: 4px; display: flex; gap: 3px; align-items: center; pointer-events: auto;
+  background: rgba(15, 17, 20, .72); border-radius: 6px; padding: 2px 3px; }
+.multi-tile .bar button { padding: 1px 6px; font-size: 13px; line-height: 1.5; background: #2a2e34cc; }
+.multi-tile .bar .st { font-size: 12px; padding: 0 5px; white-space: nowrap; color: var(--muted); }
+.multi-tile .st.running { color: var(--good); } .multi-tile .st.waiting { color: var(--warn); }
+.multi-tile .st.error { color: var(--bad); }
+.multi-sub { margin-top: 12px; }
+.multi-check { white-space: nowrap; }
+.multi-inputs select { padding: 5px; }
+.multi-table td.run-running { color: var(--good); } .multi-table td.run-waiting { color: var(--warn); }
+.multi-inputs [hidden] { display: none; }
+.multi-inputs label { white-space: nowrap; }
+.ann-check[hidden] { display: none; }

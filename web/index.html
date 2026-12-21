@@ -234,8 +234,9 @@
 <section class="tab-page" id="tab-multi">
   <div class="live">
     <div class="multi-main">
-      <div class="video multi-video"><img id="multiStream" alt="멀티 카메라 격자 영상"></div>
-      <p class="note">칸을 누르면 그 카메라 설정을 고르고, 두 번 누르면 그 칸만 크게 봅니다 (다시 두 번 누르면 격자로).</p>
+      <div class="video multi-video"><img id="multiStream" alt="멀티 카메라 격자 영상"><div id="multiOverlay" class="multi-overlay"></div></div>
+      <p class="note">칸마다 오른쪽 위 버튼으로 따로 제어합니다: ▶ 실행 / ⏸ 정지, 📸 한 장 찍기(수동·주기 모드), 💾 이 칸만 데이터셋에 저장, ⚙ 칸 설정.
+        칸을 누르면 그 카메라 설정을 고르고, 두 번 누르면 그 칸만 크게 봅니다 (다시 두 번 누르면 격자로).</p>
     </div>
     <aside>
       <section class="card">
@@ -271,6 +272,26 @@
           <label>게인 <input id="multiGain" type="number" min="0" max="48" step="0.5" inputmode="decimal"> dB</label>
         </div>
         <button id="multiApply" class="wide">노출·게인 적용 (이번 연결에만)</button>
+        <h2 class="multi-sub">실행 <span id="multiRunState" class="badge"></span></h2>
+        <div class="row">
+          <button id="multiStart" class="primary">▶ 실행</button>
+          <button id="multiStop">⏸ 정지</button>
+          <button id="multiTrigger">📸 한 장</button>
+        </div>
+        <label class="stereo-field multi-field">방식
+          <select id="multiMode"></select></label>
+        <div class="row multi-inputs">
+          <label data-for="continuous">fps <input id="multiFps" type="number" min="0" step="0.5" inputmode="decimal" placeholder="자동"></label>
+          <label data-for="interval">간격 <input id="multiInterval" type="number" min="0.05" step="0.1" inputmode="decimal"> 초</label>
+          <label data-for="hardware">입력선 <select id="multiLine"></select></label>
+        </div>
+        <div class="row multi-inputs">
+          <label>시작 지연 <input id="multiDelay" type="number" min="0" step="0.5" inputmode="decimal"> 초</label>
+        </div>
+        <label data-for="trigger" class="ann-check"><input id="multiAutosave" type="checkbox"> 찍힐 때마다 데이터셋에 자동 저장</label>
+        <button id="multiRunApply" class="wide">실행 방식 적용 (이 칸만)</button>
+        <p class="note" id="multiRunNote">연속 = 계속 찍기 (fps 비우면 프로파일 값과 멀티 뷰 상한 중 작은 값) · 주기 촬영 = 간격마다 한 장 · 수동 = 📸 를 누를 때 한 장 · 외부 신호 = 입력선에 신호가 올 때 한 장.
+          시작 지연은 ▶ 실행을 누른 뒤 그 칸이 찍기 시작할 때까지 기다리는 시간입니다 (칸마다 다르게 두면 실행 시점이 어긋납니다).</p>
         <p class="note">프로파일 파일(config/cameras/*.yaml)은 바꾸지 않습니다. 계속 쓸 값은 프로파일 파일에서 고치세요.</p>
         <div class="actions"><a id="multiSnapshot" class="stereo-download" target="_blank" rel="noopener">원본 해상도 사진 열기</a></div>
       </section>
@@ -281,8 +302,10 @@
         <p class="note" id="multiCaptureResult">각 칸의 원본 해상도 사진을 같은 묶음으로 저장합니다. 저장한 사진은 '라벨링' 탭에서 작업합니다.</p>
       </section>
       <section class="card">
-        <h2>칸별 상태</h2>
-        <table class="multi-table"><thead><tr><th>칸</th><th>카메라</th><th>fps</th><th>상태</th></tr></thead>
+        <h2>칸별 상태
+          <button id="multiStartAll" class="small" type="button" title="모든 칸 실행 (칸마다 자기 시작 지연 뒤에)">▶ 모두</button>
+          <button id="multiStopAll" class="small" type="button" title="모든 칸 정지">⏸ 모두</button></h2>
+        <table class="multi-table"><thead><tr><th>칸</th><th>카메라</th><th>fps</th><th>실행</th><th>상태</th></tr></thead>
           <tbody id="multiSlots"></tbody></table>
       </section>
     </aside>

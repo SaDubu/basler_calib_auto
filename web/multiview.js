@@ -7,7 +7,8 @@
   let socket = null;       // 상태 WebSocket
   let picked = [];         // 고른 장치 ID (칸 순서)
   let maxCameras = 8;      // 최대 대수 (서버가 알려줌)
-  let slotKey = "";        // 칸 설정 패널을 마지막으로 채운 칸·연결 (입력 중인 값을 덮어쓰지 않기 위해)
+  let slotKey = "";
+  let runKey = "";         // 실행 방식 입력 칸을 마지막으로 채운 칸·설정        // 칸 설정 패널을 마지막으로 채운 칸·연결 (입력 중인 값을 덮어쓰지 않기 위해)
 
   // 멀티 뷰 탭이 보이는지.
   //   반환: 보이면 true
@@ -111,10 +112,93 @@
       `<tr data-i="${sl.index}" class="${sl.index === s.selected ? "sel" : ""}"><td>${sl.index + 1}</td>` +
       `<td>${esc(sl.name)}<br><span class="note">${esc(sl.serial)} · ${esc(sl.profile || "")}</span></td>` +
       `<td>${sl.ok ? sl.fps : "-"}</td>` +
+      `<td class="run-${sl.state}">${esc(runText(sl))}</td>` +
       `<td class="${sl.ok ? "ok" : "err"}">${sl.ok ? "정상" : esc(sl.error || "끊김")}` +
-      `${sl.incomplete ? `<br><span class="note">불완전 ${sl.incomplete}</span>` : ""}</td></tr>`
-    ).join("") || `<tr><td colspan="4" class="note">연결된 카메라가 없습니다.</td></tr>`;
+      `${sl.incomplete ? `<br><span class="note">불완전 ${sl.incomplete}</span>` : ""}` +
+      `${sl.autosave_saved || sl.autosave_skipped ? `<br><span class="note">자동 저장 ${sl.autosave_saved}장${sl.autosave_skipped ? ` · 건너뜀 ${sl.autosave_skipped}` : ""}</span>` : ""}` +
+      `${sl.autosave_error ? `<br><span class="err">${esc(sl.autosave_error)}</span>` : ""}</td></tr>`
+    ).join("") || `<tr><td colspan="5" class="note">연결된 카메라가 없습니다.</td></tr>`;
+    $("#multiStartAll").disabled = $("#multiStopAll").disabled = !s.connected;
+    renderOverlay();
     renderSlotPanel();
+  }
+
+  // 칸의 실행 상태를 짧은 글로 (예: '연속 10 fps', '주기 2초 · 다음 1.2초', '시작까지 3.0초', '정지').
+  //   sl: 칸 상태 → 반환: 문자열
+  function runText(sl) {
+    const r = sl.run || {};
+    if (sl.state === "error") return "오류";
+    if (sl.state === "stopped") return "정지";
+    if (sl.state === "waiting") return `시작까지 ${sl.starts_in_s}초`;
+    if (r.mode === "continuous") return `연속 ${sl.frame_rate ?? ""} fps`;
+    if (r.mode === "interval") return `주기 ${r.interval_s}초 · ${sl.triggers}장` + (sl.next_trigger_in_s !== null ? ` · 다음 ${sl.next_trigger_in_s}초` : "");
+    if (r.mode === "manual") return `수동 · ${sl.triggers}장`;
+    return `외부 신호 ${r.line}`;
+  }
+
+  // 격자 영상 위 각 칸에 제어 버튼(실행/정지, 한 장, 저장, 설정)을 겹쳐 놓는다.
+  // 버튼은 한 번 만들고 글자·보이기만 바꾼다 (누르는 도중 다시 만들어져 클릭이 사라지지 않게).
+  function renderOverlay() {
+    const box = $("#multiOverlay");
+    const tiles = state && state.connected ? state.tiles || [] : [];
+    const keep = new Set();
+    for (const t of tiles) {
+      const sl = state.slots[t.index];
+      if (!sl) continue;
+      keep.add(String(t.index));
+      let el = box.querySelector(`.multi-tile[data-i="${t.index}"]`);
+      if (!el) {
+        el = document.createElement("div");
+        el.className = "multi-tile";
+        el.dataset.i = t.index;
+        el.innerHTML = `<div class="bar"><span class="st"></span>` +
+          `<button data-act="toggle" type="button"></button>` +
+          `<button data-act="trigger" type="button" title="한 장 찍기">📸</button>` +
+          `<button data-act="save" type="button" title="이 칸 지금 영상을 데이터셋에 저장">💾</button>` +
+          `<button data-act="settings" type="button" title="이 칸 설정">⚙</button></div>`;
+        box.appendChild(el);
+      }
+      Object.assign(el.style, { left: `${t.x * 100}%`, top: `${t.y * 100}%`, width: `${t.w * 100}%`, height: `${t.h * 100}%` });
+      const st = el.querySelector(".st");
+      st.textContent = runText(sl);
+      st.className = "st " + sl.state;
+      const toggle = el.querySelector('[data-act="toggle"]');
+      const on = sl.state === "running" || sl.state === "waiting";
+      toggle.textContent = on ? "⏸" : "▶";
+      toggle.title = on ? "이 칸 정지" : "이 칸 실행";
+      toggle.disabled = !sl.ok;
+      const trig = el.querySelector('[data-act="trigger"]');
+      trig.hidden = !["interval", "manual"].includes((sl.run || {}).mode);
+      trig.disabled = sl.state !== "running";
+      el.querySelector('[data-act="save"]').disabled = !sl.ok;
+    }
+    box.querySelectorAll(".multi-tile").forEach((el) => { if (!keep.has(el.dataset.i)) el.remove(); });
+  }
+
+  $("#multiOverlay").onclick = async (ev) => {
+    const b = ev.target.closest("button[data-act]");
+    if (!b || !state) return;
+    ev.stopPropagation();
+    const i = Number(b.closest(".multi-tile").dataset.i);
+    const sl = state.slots[i];
+    const what = b.dataset.act;
+    if (what === "toggle") {
+      const on = sl.state === "running" || sl.state === "waiting";
+      command(`/cameras/${i}/${on ? "stop" : "start"}`, null);
+    } else if (what === "trigger") {
+      command(`/cameras/${i}/trigger`, null);
+    } else if (what === "save") {
+      const r = await saveSlot(i);
+      if (r) toast(`${i + 1}번 칸을 데이터셋에 저장했습니다`, true);
+    } else {
+      command("/view", { layout: state.layout, focus: state.focus ?? -1, selected: i });
+    }
+  };
+
+  // 칸 하나의 지금 영상을 데이터셋에 저장한다.
+  //   i: 칸 번호 → 반환: 응답 또는 null
+  function saveSlot(i) {
+    return act(apiRoot + "/capture", { note: $("#multiCaptureNote").value.trim(), indexes: [i] });
   }
 
   // 고른 칸의 정보와 프로파일·노출·게인 입력을 채운다 (같은 칸이면 입력 중인 값은 그대로 둔다).
@@ -129,6 +213,7 @@
       `<dt>모델</dt><dd>${esc(sl.model || "-")}</dd><dt>해상도</dt><dd>${sl.width ? `${sl.width}x${sl.height}` : "-"}</dd>` +
       `<dt>프레임 속도</dt><dd>${sl.frame_rate ?? "-"} fps 설정 · ${sl.fps} fps 받음</dd>`;
     $("#multiSnapshot").href = `${apiRoot}/cameras/${sl.index}/frame.jpg`;
+    renderRunPanel(sl);
     const key = `${sl.index}|${sl.device_id}|${sl.profile}|${sl.ok}`;
     if (key === slotKey) return;
     slotKey = key;
@@ -138,6 +223,40 @@
     $("#multiGain").value = sl.gain_db ?? "";
     ["#multiExposure", "#multiGain", "#multiApply"].forEach((q) => { $(q).disabled = !sl.ok; });
   }
+
+  // 고른 칸의 실행 상태 표시와 버튼을 갱신한다 (입력 칸은 칸이나 설정이 바뀔 때만 다시 채운다).
+  //   sl: 칸 상태
+  function renderRunPanel(sl) {
+    const r = sl.run || {};
+    $("#multiRunState").textContent = runText(sl);
+    $("#multiRunState").className = "badge " + ({ running: "pass", waiting: "warn", error: "fail" }[sl.state] || "");
+    const on = sl.state === "running" || sl.state === "waiting";
+    $("#multiStart").disabled = !sl.ok || on;
+    $("#multiStop").disabled = !on;
+    $("#multiTrigger").disabled = sl.state !== "running" || !["interval", "manual"].includes(r.mode);
+    const key = `${sl.index}|${sl.device_id}|${JSON.stringify(r)}`;
+    if (key === runKey) return;
+    runKey = key;
+    $("#multiMode").innerHTML = Object.entries(state.run_modes).map(([k, v]) =>
+      `<option value="${k}" ${k === r.mode ? "selected" : ""}>${esc(v)}</option>`).join("");
+    $("#multiLine").innerHTML = state.trigger_lines.map((l) => `<option ${l === r.line ? "selected" : ""}>${l}</option>`).join("");
+    $("#multiFps").value = r.fps ?? "";
+    $("#multiFps").placeholder = `자동 (≤ ${sl.max_fps ?? "-"})`;
+    $("#multiInterval").value = r.interval_s;
+    $("#multiDelay").value = r.delay_s;
+    $("#multiAutosave").checked = !!r.autosave;
+    showModeInputs();
+  }
+
+  // 고른 실행 방식에 필요한 입력만 보인다.
+  function showModeInputs() {
+    const mode = $("#multiMode").value;
+    document.querySelectorAll("#multiSlotCard [data-for]").forEach((el) => {
+      const f = el.dataset.for;
+      el.hidden = f === "trigger" ? mode === "continuous" : f !== mode;
+    });
+  }
+  $("#multiMode").onchange = showModeInputs;
 
   // 격자 영상에서 누른 위치 → 칸 번호 (빈 칸이면 null).
   //   ev: 마우스 이벤트 → 반환: 카메라 칸 번호 또는 null
@@ -183,6 +302,24 @@
     slotKey = "";
     command(`/cameras/${state.selected}`, { exposure_us: num("#multiExposure"), gain_db: num("#multiGain") },
             "노출·게인을 적용했습니다.");
+  };
+  // 고른 칸 번호 (없으면 null).
+  const sel = () => (state && state.selected !== null && state.selected !== undefined ? state.selected : null);
+  $("#multiStart").onclick = () => { if (sel() !== null) command(`/cameras/${sel()}/start`, null); };
+  $("#multiStop").onclick = () => { if (sel() !== null) command(`/cameras/${sel()}/stop`, null); };
+  $("#multiTrigger").onclick = () => { if (sel() !== null) command(`/cameras/${sel()}/trigger`, null); };
+  $("#multiStartAll").onclick = () => command("/start", {}, "모든 칸을 실행합니다 (칸마다 시작 지연 뒤에).");
+  $("#multiStopAll").onclick = () => command("/stop", {}, "모든 칸을 멈췄습니다.");
+  $("#multiRunApply").onclick = () => {
+    if (sel() === null) return;
+    // 입력 칸 값을 숫자로 (비었거나 숫자가 아니면 null)
+    const num = (q) => { const v = parseFloat($(q).value); return Number.isFinite(v) ? v : null; };
+    const mode = $("#multiMode").value;
+    runKey = "";
+    command(`/cameras/${sel()}/run`, {
+      mode, fps: num("#multiFps") ?? 0, interval_s: num("#multiInterval"), delay_s: num("#multiDelay") ?? 0,
+      line: $("#multiLine").value, autosave: mode !== "continuous" && $("#multiAutosave").checked,
+    }, `${sel() + 1}번 칸 실행 방식을 바꿨습니다.`);
   };
   $("#multiSlots").onclick = (ev) => {
     const tr = ev.target.closest("tr[data-i]");

@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from .errors import GrabError
+from .errors import CameraError, GrabError
 from .profile import CameraProfile
 
 
@@ -277,3 +277,32 @@ class CameraBase(ABC):
     @abstractmethod
     def stop_stream(self) -> None:
         """연속 취득을 멈춘다."""
+
+    # ------------------------------------------------------------------ 트리거 (기본: 지원 안 함)
+    def set_free_run(self) -> None:
+        """트리거를 끄고 frame_rate 대로 계속 찍는다. 트리거를 지원하는 카메라가 덮어쓴다.
+
+        예외:
+            CameraError: 이 카메라 종류가 지원하지 않을 때.
+        """
+        raise CameraError(f"{type(self).__name__} 는 실행 방식 바꾸기(트리거)를 지원하지 않습니다.")
+
+    def set_trigger(self, source: str, activation: str = "RisingEdge") -> None:
+        """한 장씩 트리거로 찍게 한다. 트리거를 지원하는 카메라가 덮어쓴다.
+
+        인자:
+            source: 'Software'(PC 명령) / 'Line1' 등 외부 신호.
+            activation: 외부 신호 기준 ('RisingEdge' / 'FallingEdge').
+
+        예외:
+            CameraError: 이 카메라 종류가 지원하지 않을 때.
+        """
+        raise CameraError(f"{type(self).__name__} 는 트리거를 지원하지 않습니다.")
+
+    def software_trigger(self) -> None:
+        """소프트웨어 트리거를 한 번 보낸다. 트리거를 지원하는 카메라가 덮어쓴다.
+
+        예외:
+            CameraError: 이 카메라 종류가 지원하지 않을 때.
+        """
+        raise CameraError(f"{type(self).__name__} 는 소프트웨어 트리거를 지원하지 않습니다.")
