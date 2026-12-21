@@ -15,7 +15,9 @@ from .fake import FakeCamera
 from .discovery import (DeviceInfo, discover_cameras, find_device, open_device, placeholder_devices,
                         practice_devices)
 from .group import CameraGroup
-from .multi import MAX_CAMERAS, RUN_MODES, TRIGGER_LINES, CameraSlot, MultiCamera, RunSettings
+from .multi import MAX_CAMERAS, TRIGGER_LINES, CameraSlot, MultiCamera, RunSettings
+from .run_modes import RUN_MODE_TYPES, RUN_MODES, RunMode, get_mode, register_mode
+from .slot_scheduler import RunStatus, SlotScheduler
 
 
 def open_camera(profile: CameraProfile | None = None, fake: bool = False, **fake_kwargs):
@@ -45,6 +47,7 @@ __all__ = [
     "CameraBase", "FrameBuffer", "Camera", "FakeCamera", "open_camera", "list_devices",
     "DeviceInfo", "discover_cameras", "find_device", "open_device", "placeholder_devices", "practice_devices",
     "CameraGroup", "MultiCamera", "CameraSlot", "MAX_CAMERAS", "RunSettings", "RUN_MODES", "TRIGGER_LINES",
+    "RunMode", "RUN_MODE_TYPES", "get_mode", "register_mode", "RunStatus", "SlotScheduler",
     "CameraProfile", "BoardSpec", "load_profile", "load_board", "list_profiles",
     "load_app_config", "load_calibration_config", "CONFIG_DIR", "PROJECT_ROOT",
     "CameraError", "CameraNotFoundError", "CameraNotOpenError", "GrabError", "ProfileError",

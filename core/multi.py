@@ -14,7 +14,8 @@ CameraGroup 을 상속해서 닫기·스트림·끊김 확인은 스테레오와
     - 실행 방식(RunSettings.mode): continuous(연속, 칸별 fps) / interval(주기 촬영, N초마다 소프트웨어 트리거)
       / manual(수동, '찍기'를 누를 때 한 장) / hardware(외부 신호 입력선으로 한 장씩).
     - 시작 지연(delay_s): '실행'을 누른 뒤 이 시간이 지나야 그 칸이 찍기 시작한다 → 칸마다 실행 시점을 다르게 할 수 있다.
-    주기 촬영과 시작 지연은 묶음 하나의 스케줄러 스레드가 처리한다.
+    방식마다의 동작은 core/run_modes.py 의 RunMode 클래스가, 시작 지연·주기 트리거와 칸별 실행 상태는
+    core/slot_scheduler.py 의 SlotScheduler 가 맡는다 (이 파일은 카메라 열기·설정만).
 
     group = MultiCamera(devices[:4], max_fps=10)
     group.open(); group.start_stream()
@@ -26,9 +27,8 @@ CameraGroup 을 상속해서 닫기·스트림·끊김 확인은 스테레오와
 from __future__ import annotations
 
 import copy
+import dataclasses
 import logging
-import threading
-import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -39,11 +39,12 @@ from .discovery import open_device
 from .errors import CameraError
 from .group import CameraGroup
 from .profile import CONFIG_DIR, CameraProfile, load_profile
+from .run_modes import RunMode, get_mode
+from .slot_scheduler import RunStatus, SlotScheduler
 
 log = logging.getLogger(__name__)
 
 MAX_CAMERAS = 8  # 동시에 열 수 있는 최대 카메라 수
-RUN_MODES = {"continuous": "연속", "interval": "주기 촬영", "manual": "수동 (한 장씩)", "hardware": "외부 신호"}  # 실행 방식
 TRIGGER_LINES = ("Line1", "Line2", "Line3", "Line4")  # 외부 신호 입력선 이름 (카메라 모델마다 쓸 수 있는 선이 다름)
 MIN_INTERVAL_S, MAX_INTERVAL_S = 0.05, 3600.0  # 주기 촬영 간격 범위 (초)
 MAX_DELAY_S = 3600.0  # 시작 지연 최대 (초)
@@ -72,8 +73,7 @@ class RunSettings:
             CameraError: 모르는 방식이거나 값이 범위를 벗어났을 때.
         """
         r = copy.copy(self)
-        if r.mode not in RUN_MODES:
-            raise CameraError(f"모르는 실행 방식입니다: {r.mode} (가능: {', '.join(RUN_MODES)})")
+        mode = get_mode(r.mode)
         if r.fps is not None:
             r.fps = float(r.fps)
             if not 0.1 <= r.fps <= 1000:
@@ -88,9 +88,39 @@ class RunSettings:
             raise CameraError(f"시작 지연은 0 ~ {MAX_DELAY_S:g} 초 사이여야 합니다.")
         if r.line not in TRIGGER_LINES:
             raise CameraError(f"외부 신호 입력선은 {', '.join(TRIGGER_LINES)} 중 하나입니다.")
-        if r.autosave and r.mode == "continuous":
-            raise CameraError("연속 모드에서는 자동 저장을 쓸 수 없습니다 (주기·수동·외부 신호 모드에서 쓰세요).")
+        r.autosave = bool(r.autosave)
+        if r.autosave and not mode.allows_autosave:
+            raise CameraError(f"'{mode.label}' 모드에서는 자동 저장을 쓸 수 없습니다 (계속 찍히는 방식이라 디스크가 넘칩니다).")
         return r
+
+    @property
+    def mode_obj(self) -> RunMode:
+        """이 설정의 실행 방식 객체 (전략).
+
+        반환:
+            RunMode.
+
+        예외:
+            CameraError: 모르는 방식일 때.
+        """
+        return get_mode(self.mode)
+
+    def updated(self, **changes: Any) -> "RunSettings":
+        """일부 항목만 바꾼 새 설정 (검사는 validate 에서).
+
+        인자:
+            changes: 바꿀 항목 (mode, fps, interval_s, delay_s, line, autosave).
+
+        반환:
+            새 RunSettings.
+
+        예외:
+            CameraError: 모르는 항목 이름이 있을 때.
+        """
+        unknown = set(changes) - {f.name for f in dataclasses.fields(self)}
+        if unknown:
+            raise CameraError(f"모르는 실행 설정 항목입니다: {', '.join(sorted(unknown))}")
+        return dataclasses.replace(self, **changes)
 
     def to_dict(self) -> dict[str, Any]:
         """화면(JSON)용 dict.
@@ -98,7 +128,7 @@ class RunSettings:
         반환:
             {mode, mode_name, fps, interval_s, delay_s, line, autosave}.
         """
-        return {**asdict(self), "mode_name": RUN_MODES[self.mode]}
+        return {**asdict(self), "mode_name": self.mode_obj.label}
 
 
 @dataclass
@@ -111,11 +141,7 @@ class CameraSlot:
     profile: CameraProfile | None = None  # 실제 적용한 프로파일
     error: str | None = None  # 열기 실패 / 끊김 이유 (정상이면 None)
     info: dict[str, Any] = field(default_factory=dict)  # 카메라 정보 캐시 (모델, 시리얼, 해상도)
-    run: RunSettings = field(default_factory=RunSettings)  # 실행 방식
-    running: bool = False  # 사용자가 '실행' 상태로 둔 칸인지 (정지면 False)
-    start_at: float | None = None  # 시작 지연 중이면 실제로 시작할 시각 (time.monotonic)
-    next_trigger: float | None = None  # 주기 촬영의 다음 트리거 시각 (time.monotonic)
-    triggers: int = 0  # 이번 실행에서 보낸 트리거 수
+    run: RunSettings = field(default_factory=RunSettings)  # 실행 방식 (바꿀 때는 MultiCamera.configure_slot)
     max_fps: float | None = None  # 이 카메라 프로파일의 원래 프레임 속도 (연속 모드 fps 상한)
 
     @property
@@ -158,14 +184,13 @@ class CameraSlot:
         return self.cam.latest_frame_meta()
 
     def summary(self) -> dict[str, Any]:
-        """화면(JSON)에 보낼 칸 정보.
+        """화면(JSON)에 보낼 칸의 고정 정보 (실행 상태는 MultiCamera.slot_summary 가 덧붙인다).
 
         반환:
             {index, device_id, name, serial, model, profile, ok, error, width, height, exposure_us, gain_db, frame_rate,
-             max_fps, run, running, state, starts_in_s, next_trigger_in_s, triggers}.
+             max_fps, run}.
         """
         acq = self.profile.acquisition if self.profile else None
-        now = time.monotonic()
         return {
             "index": self.index, "device_id": self.device.get("id"), "name": self.device.get("name"),
             "serial": self.device.get("serial"), "model": self.info.get("model") or self.device.get("model"),
@@ -175,25 +200,8 @@ class CameraSlot:
             "width": self.info.get("width"), "height": self.info.get("height"),
             "exposure_us": acq.exposure_us if acq else None, "gain_db": acq.gain_db if acq else None,
             "frame_rate": acq.frame_rate if acq else None, "max_fps": self.max_fps,
-            "run": self.run.to_dict(), "running": self.running, "state": self.state(),
-            "starts_in_s": round(max(0.0, self.start_at - now), 1) if self.start_at is not None else None,
-            "next_trigger_in_s": round(max(0.0, self.next_trigger - now), 1) if self.next_trigger is not None else None,
-            "triggers": self.triggers,
+            "run": self.run.to_dict(),
         }
-
-    def state(self) -> str:
-        """칸 상태 한 단어.
-
-        반환:
-            'error' (열기 실패·끊김) / 'stopped' / 'waiting' (시작 지연 중) / 'running'.
-        """
-        if not self.ok:
-            return "error"
-        if not self.running:
-            return "stopped"
-        if self.start_at is not None:
-            return "waiting"
-        return "running"
 
 
 class MultiCamera(CameraGroup):
@@ -226,11 +234,7 @@ class MultiCamera(CameraGroup):
         self.max_fps = max_fps  # 프레임 속도 상한 (fps)
         self.fake_kwargs_for = fake_kwargs_for  # 가상 카메라 인자 생성 함수
         self._streaming = False  # start_stream() 했는지 (다시 연 칸도 바로 스트림을 시작하기 위해)
-        self._sched_lock = threading.RLock()  # 칸 실행 상태(running/start_at/next_trigger) 보호
-        self._wake = threading.Event()  # 스케줄러를 깨우는 신호 (설정이 바뀌었을 때)
-        self._sched_stop = threading.Event()  # 스케줄러 종료 신호
-        self._sched: threading.Thread | None = None  # 스케줄러 스레드 (시작 지연, 주기 촬영)
-        self.on_trigger: Callable[[int], None] | None = None  # 트리거를 보낸 뒤 부를 함수 (칸 번호), 선택
+        self.scheduler = SlotScheduler()  # 칸별 실행 상태, 시작 지연, 자동 트리거
         profiles = profiles or {}
         self.slots: list[CameraSlot] = [  # 칸 목록 (화면 순서)
             CameraSlot(index=i, device=dict(d), profile_name=profiles.get(d.get("id")))
@@ -279,10 +283,11 @@ class MultiCamera(CameraGroup):
             slot.cam, slot.profile, slot.error = cam, prof, None
             slot.info = cam.info()
             self.cams[slot.key] = cam
+            self.scheduler.set_applied_fps(index, prof.acquisition.frame_rate)
             if slot.run.mode != "continuous" or slot.run.fps:
                 self._apply_run(slot)
-            if self._streaming and slot.running:
-                self._begin(slot)
+            if self._streaming and self.scheduler.is_running(index):
+                self.scheduler.begin(slot)
         except Exception as e:
             log.error("멀티 뷰 %d번 카메라 열기 실패 (%s): %s", index + 1, slot.device.get("id"), e)
             if cam is not None:
@@ -301,78 +306,44 @@ class MultiCamera(CameraGroup):
             indexes: 실행할 칸 번호 (None 이면 모든 칸).
         """
         self._streaming = True
-        self._ensure_scheduler()
         for i in (range(len(self.slots)) if indexes is None else indexes):
             self.start_slot(i)
 
     def stop_stream(self) -> None:
         """모든 칸의 스트림과 스케줄러를 멈춘다 (칸의 '실행' 표시도 끈다)."""
         self._streaming = False
-        self._sched_stop.set()
-        self._wake.set()
-        if self._sched is not None and self._sched is not threading.current_thread():
-            self._sched.join(timeout=2)
-        self._sched = None
-        with self._sched_lock:
-            for slot in self.slots:
-                slot.running, slot.start_at, slot.next_trigger = False, None, None
+        self.scheduler.shutdown()
         super().stop_stream()
 
     # ------------------------------------------------------------------ 칸별 실행 제어
-    def _ensure_scheduler(self) -> None:
-        """스케줄러 스레드가 없으면 시작한다."""
-        if self._sched is not None and self._sched.is_alive():
-            return
-        self._sched_stop.clear()
-        self._sched = threading.Thread(target=self._schedule_loop, name="multiview-schedule", daemon=True)
-        self._sched.start()
+    @property
+    def on_trigger(self) -> Callable[[int], None] | None:
+        """트리거를 보낸 뒤 부를 함수 (칸 번호).
+
+        반환:
+            함수 또는 None.
+        """
+        return self.scheduler.on_trigger
+
+    @on_trigger.setter
+    def on_trigger(self, fn: Callable[[int], None] | None) -> None:
+        """트리거 알림 함수를 정한다.
+
+        인자:
+            fn: 함수 (칸 번호) 또는 None.
+        """
+        self.scheduler.on_trigger = fn
 
     def _apply_run(self, slot: CameraSlot) -> None:
-        """칸의 실행 방식을 카메라에 적용한다 (스트림을 멈춘 상태에서 부른다).
+        """칸의 실행 방식을 카메라에 적용한다 (스트림을 멈춘 상태에서 부른다). 실제 동작은 방식 객체가 정한다.
 
         인자:
             slot: 칸.
         """
-        cam, r = slot.cam, slot.run
-        if r.mode == "continuous":
-            cam.set_free_run()
-            fps = r.fps
-            if not fps:   # 지정하지 않았으면 프로파일 값과 멀티 뷰 상한 중 작은 값
-                caps = [x for x in (slot.max_fps, self.max_fps) if x]
-                fps = min(caps) if caps else None
-            if fps:
-                cam.set_frame_rate(float(fps))
-                slot.profile.acquisition.frame_rate = float(fps)
-        elif r.mode in ("interval", "manual"):
-            cam.set_trigger("Software")
-        else:
-            cam.set_trigger(r.line)
-
-    def _begin(self, slot: CameraSlot) -> None:
-        """칸 시작: 시작 지연이 있으면 예약만, 없으면 바로 스트림 시작.
-
-        인자:
-            slot: 칸 (카메라가 열려 있어야 함).
-        """
-        with self._sched_lock:
-            slot.triggers = 0
-            slot.next_trigger = None
-            if slot.run.delay_s > 0:
-                slot.start_at = time.monotonic() + slot.run.delay_s
-            else:
-                slot.start_at = None
-                self._start_now(slot)
-        self._wake.set()
-
-    def _start_now(self, slot: CameraSlot) -> None:
-        """칸의 스트림을 지금 시작한다 (주기 촬영이면 첫 트리거를 바로 예약).
-
-        인자:
-            slot: 칸.
-        """
-        slot.cam.start_stream()
-        if slot.run.mode == "interval":
-            slot.next_trigger = time.monotonic()
+        fps = slot.run.mode_obj.apply(slot.cam, slot.run, [slot.max_fps, self.max_fps])
+        if fps:
+            slot.profile.acquisition.frame_rate = float(fps)
+        self.scheduler.set_applied_fps(slot.index, fps or slot.profile.acquisition.frame_rate)
 
     def start_slot(self, index: int) -> CameraSlot:
         """칸 하나를 실행한다 (다른 칸은 그대로). 열려 있지 않은 칸은 '실행' 표시만 하고 다시 열 때 시작한다.
@@ -385,13 +356,12 @@ class MultiCamera(CameraGroup):
         """
         slot = self._slot(index)
         self._streaming = True
-        self._ensure_scheduler()
-        with self._sched_lock:
+        with self.scheduler.locked():
             if slot.cam is not None:
                 slot.cam.stop_stream()
-            slot.running = True
-            if slot.cam is not None:
-                self._begin(slot)
+                self.scheduler.begin(slot)
+            else:
+                self.scheduler.set_running(index, True)
         return slot
 
     def stop_slot(self, index: int) -> CameraSlot:
@@ -404,8 +374,8 @@ class MultiCamera(CameraGroup):
             그 슬롯.
         """
         slot = self._slot(index)
-        with self._sched_lock:
-            slot.running, slot.start_at, slot.next_trigger = False, None, None
+        with self.scheduler.locked():
+            self.scheduler.set_running(index, False)
             if slot.cam is not None:
                 slot.cam.stop_stream()
         return slot
@@ -425,31 +395,32 @@ class MultiCamera(CameraGroup):
         """
         slot = self._slot(index)
         new = run.validate(slot.max_fps)
-        with self._sched_lock:
+        sched = self.scheduler
+        with sched.locked():
             old = slot.run
-            was_running = slot.running and slot.cam is not None
-            if slot.cam is not None:
-                slot.cam.stop_stream()
-                slot.start_at = slot.next_trigger = None
-                try:
-                    slot.run = new
-                    self._apply_run(slot)
-                except Exception as e:
-                    slot.run = old
-                    try:
-                        self._apply_run(slot)
-                    finally:
-                        if was_running:
-                            self._begin(slot)
-                    raise CameraError(f"{index + 1}번 칸에 실행 방식을 적용하지 못했습니다: {e}") from e
-            else:
+            was_running = sched.is_running(index) and slot.cam is not None
+            if slot.cam is None:
                 slot.run = new
+                return slot
+            slot.cam.stop_stream()
+            sched.pause(index)
+            try:
+                slot.run = new
+                self._apply_run(slot)
+            except Exception as e:
+                slot.run = old
+                try:
+                    self._apply_run(slot)
+                finally:
+                    if was_running:
+                        sched.begin(slot)
+                raise CameraError(f"{index + 1}번 칸에 실행 방식을 적용하지 못했습니다: {e}") from e
             if was_running:
-                self._begin(slot)
+                sched.begin(slot)
         return slot
 
     def trigger_slot(self, index: int) -> CameraSlot:
-        """칸 하나에 지금 한 장 찍으라는 신호(소프트웨어 트리거)를 보낸다 (수동·주기 촬영 모드).
+        """칸 하나에 지금 한 장 찍으라는 신호(소프트웨어 트리거)를 보낸다 (방식이 can_trigger 일 때만).
 
         인자:
             index: 슬롯 번호.
@@ -458,68 +429,38 @@ class MultiCamera(CameraGroup):
             그 슬롯.
 
         예외:
-            CameraError: 연속·외부 신호 모드이거나, 실행 중이 아니거나, 시작 지연 중일 때.
+            CameraError: 한 장 찍기를 쓸 수 없는 방식이거나, 실행 중이 아니거나, 시작 지연 중일 때.
         """
         slot = self._slot(index)
-        if slot.run.mode not in ("interval", "manual"):
-            raise CameraError(f"{index + 1}번 칸은 '{RUN_MODES[slot.run.mode]}' 모드라서 한 장 찍기를 쓸 수 없습니다.")
-        with self._sched_lock:
-            if slot.cam is None or not slot.running:
-                raise CameraError(f"{index + 1}번 칸이 실행 중이 아닙니다. 먼저 '실행'을 누르세요.")
-            if slot.start_at is not None:
-                raise CameraError(f"{index + 1}번 칸은 시작 지연 중입니다.")
-            self._fire(slot)
+        self.scheduler.trigger(slot)
         return slot
 
-    def _fire(self, slot: CameraSlot) -> None:
-        """칸에 소프트웨어 트리거를 보낸다 (실패하면 로그만).
+    def run_status(self, index: int) -> RunStatus:
+        """칸의 지금 실행 상태 (읽기 전용).
 
         인자:
-            slot: 칸.
-        """
-        try:
-            slot.cam.software_trigger()
-            slot.triggers += 1
-        except Exception as e:
-            log.warning("%d번 칸 트리거 실패: %s", slot.index + 1, e)
-            return
-        if self.on_trigger is not None:
-            try:
-                self.on_trigger(slot.index)
-            except Exception:  # pragma: no cover
-                log.exception("on_trigger 오류")
+            index: 슬롯 번호.
 
-    def _schedule_loop(self) -> None:
-        """스케줄러 스레드: 시작 지연이 끝난 칸을 시작하고, 주기 촬영 칸에 때맞춰 트리거를 보낸다."""
-        while not self._sched_stop.is_set():
-            now = time.monotonic()
-            due: list[float] = []
-            with self._sched_lock:
-                for slot in self.slots:
-                    if not slot.running or slot.cam is None:
-                        continue
-                    if slot.start_at is not None:
-                        if now >= slot.start_at:
-                            slot.start_at = None
-                            try:
-                                self._start_now(slot)
-                            except Exception as e:
-                                log.error("%d번 칸 시작 실패: %s", slot.index + 1, e)
-                                slot.error = str(e)
-                                continue
-                        else:
-                            due.append(slot.start_at)
-                            continue
-                    if slot.run.mode == "interval" and slot.next_trigger is not None:
-                        if now >= slot.next_trigger:
-                            self._fire(slot)
-                            # 밀린 주기는 건너뛴다 (PC 가 잠깐 멈춰도 한꺼번에 몰아 찍지 않게)
-                            nxt = slot.next_trigger + slot.run.interval_s
-                            slot.next_trigger = nxt if nxt > now else now + slot.run.interval_s
-                        due.append(slot.next_trigger)
-            wait = min(due) - time.monotonic() if due else 0.5
-            self._wake.wait(max(0.001, min(wait, 0.5)))
-            self._wake.clear()
+        반환:
+            RunStatus.
+        """
+        return self.scheduler.status(self._slot(index))
+
+    def slot_summary(self, index: int) -> dict[str, Any]:
+        """화면(JSON)에 보낼 칸 정보 (고정 정보 + 실행 상태).
+
+        인자:
+            index: 슬롯 번호.
+
+        반환:
+            CameraSlot.summary() 에 running, state, starts_in_s, next_trigger_in_s, triggers, can_trigger,
+            autosave, run_text 를 더한 dict.
+        """
+        slot = self._slot(index)
+        st = self.scheduler.status(slot).to_dict()
+        st["run_text"] = st.pop("text")
+        st.pop("mode")
+        return {**slot.summary(), **st}
 
     def close_slot(self, index: int) -> None:
         """칸 하나의 카메라를 닫는다 (다른 칸은 그대로).
@@ -621,7 +562,7 @@ class MultiCamera(CameraGroup):
         """칸별 요약 정보.
 
         반환:
-            {count, max_fps, slots: [CameraSlot.summary(), ...]}.
+            {count, max_fps, slots: [slot_summary(i), ...]}.
         """
         return {"count": len(self.slots), "max_fps": self.max_fps,
-                "slots": [s.summary() for s in self.slots]}
+                "slots": [self.slot_summary(s.index) for s in self.slots]}

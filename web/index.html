@@ -281,14 +281,14 @@
         <label class="stereo-field multi-field">방식
           <select id="multiMode"></select></label>
         <div class="row multi-inputs">
-          <label data-for="continuous">fps <input id="multiFps" type="number" min="0" step="0.5" inputmode="decimal" placeholder="자동"></label>
-          <label data-for="interval">간격 <input id="multiInterval" type="number" min="0.05" step="0.1" inputmode="decimal"> 초</label>
-          <label data-for="hardware">입력선 <select id="multiLine"></select></label>
+          <label data-field="fps">fps <input id="multiFps" type="number" min="0" step="0.5" inputmode="decimal" placeholder="자동"></label>
+          <label data-field="interval_s">간격 <input id="multiInterval" type="number" min="0.05" step="0.1" inputmode="decimal"> 초</label>
+          <label data-field="line">입력선 <select id="multiLine"></select></label>
         </div>
         <div class="row multi-inputs">
           <label>시작 지연 <input id="multiDelay" type="number" min="0" step="0.5" inputmode="decimal"> 초</label>
         </div>
-        <label data-for="trigger" class="ann-check"><input id="multiAutosave" type="checkbox"> 찍힐 때마다 데이터셋에 자동 저장</label>
+        <label id="multiAutosaveRow" class="ann-check"><input id="multiAutosave" type="checkbox"> 찍힐 때마다 데이터셋에 자동 저장</label>
         <button id="multiRunApply" class="wide">실행 방식 적용 (이 칸만)</button>
         <p class="note" id="multiRunNote">연속 = 계속 찍기 (fps 비우면 프로파일 값과 멀티 뷰 상한 중 작은 값) · 주기 촬영 = 간격마다 한 장 · 수동 = 📸 를 누를 때 한 장 · 외부 신호 = 입력선에 신호가 올 때 한 장.
           시작 지연은 ▶ 실행을 누른 뒤 그 칸이 찍기 시작할 때까지 기다리는 시간입니다 (칸마다 다르게 두면 실행 시점이 어긋납니다).</p>

@@ -123,17 +123,11 @@
     renderSlotPanel();
   }
 
-  // 칸의 실행 상태를 짧은 글로 (예: '연속 10 fps', '주기 2초 · 다음 1.2초', '시작까지 3.0초', '정지').
-  //   sl: 칸 상태 → 반환: 문자열
+  // 칸의 실행 상태를 짧은 글로. 글은 서버(실행 방식 클래스)가 만들고, 여기서는 다음 자동 트리거까지 남은 시간만 붙인다.
+  //   sl: 칸 상태 → 반환: 문자열 (예: '연속 10 fps', '주기 2초 · 3장 · 다음 1.2초', '정지 · 수동 (한 장씩)')
   function runText(sl) {
-    const r = sl.run || {};
-    if (sl.state === "error") return "오류";
-    if (sl.state === "stopped") return "정지";
-    if (sl.state === "waiting") return `시작까지 ${sl.starts_in_s}초`;
-    if (r.mode === "continuous") return `연속 ${sl.frame_rate ?? ""} fps`;
-    if (r.mode === "interval") return `주기 ${r.interval_s}초 · ${sl.triggers}장` + (sl.next_trigger_in_s !== null ? ` · 다음 ${sl.next_trigger_in_s}초` : "");
-    if (r.mode === "manual") return `수동 · ${sl.triggers}장`;
-    return `외부 신호 ${r.line}`;
+    const next = sl.state === "running" && sl.next_trigger_in_s !== null ? ` · 다음 ${sl.next_trigger_in_s}초` : "";
+    return (sl.run_text || sl.state) + next;
   }
 
   // 격자 영상 위 각 칸에 제어 버튼(실행/정지, 한 장, 저장, 설정)을 겹쳐 놓는다.
@@ -168,7 +162,7 @@
       toggle.title = on ? "이 칸 정지" : "이 칸 실행";
       toggle.disabled = !sl.ok;
       const trig = el.querySelector('[data-act="trigger"]');
-      trig.hidden = !["interval", "manual"].includes((sl.run || {}).mode);
+      trig.hidden = !sl.can_trigger;
       trig.disabled = sl.state !== "running";
       el.querySelector('[data-act="save"]').disabled = !sl.ok;
     }
@@ -233,12 +227,12 @@
     const on = sl.state === "running" || sl.state === "waiting";
     $("#multiStart").disabled = !sl.ok || on;
     $("#multiStop").disabled = !on;
-    $("#multiTrigger").disabled = sl.state !== "running" || !["interval", "manual"].includes(r.mode);
+    $("#multiTrigger").disabled = sl.state !== "running" || !sl.can_trigger;
     const key = `${sl.index}|${sl.device_id}|${JSON.stringify(r)}`;
     if (key === runKey) return;
     runKey = key;
-    $("#multiMode").innerHTML = Object.entries(state.run_modes).map(([k, v]) =>
-      `<option value="${k}" ${k === r.mode ? "selected" : ""}>${esc(v)}</option>`).join("");
+    $("#multiMode").innerHTML = Object.entries(state.run_modes).map(([k, m]) =>
+      `<option value="${esc(k)}" ${k === r.mode ? "selected" : ""}>${esc(m.label)}</option>`).join("");
     $("#multiLine").innerHTML = state.trigger_lines.map((l) => `<option ${l === r.line ? "selected" : ""}>${l}</option>`).join("");
     $("#multiFps").value = r.fps ?? "";
     $("#multiFps").placeholder = `자동 (≤ ${sl.max_fps ?? "-"})`;
@@ -248,13 +242,11 @@
     showModeInputs();
   }
 
-  // 고른 실행 방식에 필요한 입력만 보인다.
+  // 고른 실행 방식에 필요한 입력만 보인다 (어떤 입력이 필요한지는 서버의 run_modes[방식].fields / allows_autosave).
   function showModeInputs() {
-    const mode = $("#multiMode").value;
-    document.querySelectorAll("#multiSlotCard [data-for]").forEach((el) => {
-      const f = el.dataset.for;
-      el.hidden = f === "trigger" ? mode === "continuous" : f !== mode;
-    });
+    const m = (state && state.run_modes[$("#multiMode").value]) || { fields: [], allows_autosave: false };
+    document.querySelectorAll("#multiSlotCard [data-field]").forEach((el) => { el.hidden = !m.fields.includes(el.dataset.field); });
+    $("#multiAutosaveRow").hidden = !m.allows_autosave;
   }
   $("#multiMode").onchange = showModeInputs;
 
@@ -315,10 +307,11 @@
     // 입력 칸 값을 숫자로 (비었거나 숫자가 아니면 null)
     const num = (q) => { const v = parseFloat($(q).value); return Number.isFinite(v) ? v : null; };
     const mode = $("#multiMode").value;
+    const allowsAutosave = !!(state.run_modes[mode] || {}).allows_autosave;
     runKey = "";
     command(`/cameras/${sel()}/run`, {
       mode, fps: num("#multiFps") ?? 0, interval_s: num("#multiInterval"), delay_s: num("#multiDelay") ?? 0,
-      line: $("#multiLine").value, autosave: mode !== "continuous" && $("#multiAutosave").checked,
+      line: $("#multiLine").value, autosave: allowsAutosave && $("#multiAutosave").checked,
     }, `${sel() + 1}번 칸 실행 방식을 바꿨습니다.`);
   };
   $("#multiSlots").onclick = (ev) => {

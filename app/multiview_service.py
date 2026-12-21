@@ -12,7 +12,7 @@
     4) 원본 해상도 영상은 요청할 때만(칸별 스냅샷) 인코딩한다.
 
 칸별 실행 제어 (core.MultiCamera): 칸마다 실행/정지, 실행 방식(연속·주기·수동·외부 신호), 시작 지연, fps.
-트리거로 찍는 칸은 '자동 저장'을 켜면 새로 찍힌 장마다 데이터셋에 저장한다 (자동 저장 스레드).
+트리거로 찍는 칸은 '자동 저장'을 켜면 새로 찍힌 장마다 데이터셋에 저장한다 (app/autosave.py AutoSaver).
 """
 from __future__ import annotations
 
@@ -28,8 +28,9 @@ import cv2
 import numpy as np
 
 from calib.guide import generate_targets
-from core import (CONFIG_DIR, MAX_CAMERAS, RUN_MODES, TRIGGER_LINES, CameraError, MultiCamera, ProfileError,
-                  RunSettings, discover_cameras, list_profiles, load_app_config, load_board)
+from core import (CONFIG_DIR, MAX_CAMERAS, RUN_MODE_TYPES, TRIGGER_LINES, CameraError, CameraSlot, MultiCamera,
+                  ProfileError, RunStatus, discover_cameras, list_profiles, load_app_config, load_board)
+from .autosave import AutoSaver
 from .grid import GAP, GRID_SIZES, GridComposer, TileLabel, grid_cells, grid_layout
 from .service import ServiceError
 from .streaming import FramePublisher
@@ -82,8 +83,7 @@ class MultiViewService:
         # 수집(라벨링용 저장) 연결: create_app 이 채운다. None 이면 저장 기능을 쓸 수 없다
         self.image_sink: Callable[[np.ndarray, dict], str] | None = None  # (사진, 촬영 정보) → 사진 ID
         self.calibration_lookup: Callable[[str], str | None] | None = None  # 시리얼 → 사용 중인 캘리브레이션 버전
-        self._autosave: threading.Thread | None = None  # 자동 저장 스레드
-        self._saved: dict[int, dict[str, Any]] = {}  # 칸 → {last_fid, saved, skipped, error} (자동 저장 현황)
+        self.autosaver = AutoSaver(self._lock, self._autosave_group, self._save_auto)  # 자동 저장 스레드와 현황
 
     # ================================================================== 시작 / 종료
     def start(self) -> None:
@@ -93,8 +93,7 @@ class MultiViewService:
         self._stop.clear()
         self._worker = threading.Thread(target=self._run, name="multiview", daemon=True)
         self._worker.start()
-        self._autosave = threading.Thread(target=self._autosave_loop, name="multiview-autosave", daemon=True)
-        self._autosave.start()
+        self.autosaver.start()
 
     def stop(self) -> None:
         """합성 스레드를 멈추고 카메라를 모두 닫는다."""
@@ -102,9 +101,7 @@ class MultiViewService:
         if self._worker is not None:
             self._worker.join(timeout=3)
             self._worker = None
-        if self._autosave is not None:
-            self._autosave.join(timeout=3)
-            self._autosave = None
+        self.autosaver.stop()
         self._close_group()
 
     # ================================================================== 장치
@@ -226,7 +223,7 @@ class MultiViewService:
             group, self.group = self.group, None
             self.focus = self.selected = None
             self._fps.clear()
-            self._saved.clear()
+            self.autosaver.reset()
             self._last_key = None
             self.composer.forget()
         if group is not None:
@@ -318,12 +315,11 @@ class MultiViewService:
             self._last_key = None  # 다음 합성 때 바로 다시 그린다
         return self.status()
 
-    def _group_call(self, fn, *args) -> dict:
-        """묶음 함수를 잠금 안에서 부르고 카메라 오류를 ServiceError 로 바꾼 뒤 status() 를 돌려준다.
+    def _with_group(self, action: Callable[[MultiCamera], Any]) -> dict:
+        """묶음에 할 일을 잠금 안에서 하고 카메라 오류를 ServiceError 로 바꾼 뒤 status() 를 돌려준다.
 
         인자:
-            fn: MultiCamera 의 함수 이름.
-            *args: 인자.
+            action: 묶음을 받아 일을 하는 함수 (예: lambda g: g.start_slot(1)).
 
         반환:
             status().
@@ -334,11 +330,23 @@ class MultiViewService:
         with self._lock:
             group = self._require_group()
             try:
-                getattr(group, fn)(*args)
+                action(group)
             except CameraError as e:
                 raise ServiceError(str(e)) from e
             self._last_key = None  # 다음 합성 때 바로 다시 그린다
         return self.status()
+
+    def _targets(self, indexes: list[int] | None) -> list[int]:
+        """칸 번호 목록을 확인한다 (None 이면 모든 칸).
+
+        인자:
+            indexes: 칸 번호 목록 또는 None.
+
+        반환:
+            확인한 칸 번호 목록.
+        """
+        group = self._require_group()
+        return list(range(len(group.slots))) if indexes is None else [self._check_index(i) for i in indexes]
 
     def set_run(self, index: int, settings: dict[str, Any]) -> dict:
         """칸 하나의 실행 방식(연속/주기/수동/외부 신호, fps, 간격, 시작 지연, 자동 저장)을 바꾼다.
@@ -346,22 +354,24 @@ class MultiViewService:
 
         인자:
             index: 칸 번호.
-            settings: RunSettings 항목 dict (빠진 항목은 지금 값 그대로).
+            settings: RunSettings 항목 dict (빠진 항목·None 은 지금 값 그대로, fps 0 은 자동).
 
         반환:
             status().
         """
         with self._lock:
             self._check_index(index)
-            cur = self.group.slots[index].run
-            known = {k: v for k, v in settings.items() if k in cur.__dataclass_fields__ and v is not None}
+            changes = {k: v for k, v in settings.items() if v is not None}
             if "fps" in settings and not settings.get("fps"):
-                known["fps"] = None   # 0 / 빈 값 = 자동 (프로파일과 상한 중 작은 값)
-            run = RunSettings(**{**cur.__dict__, **known})
+                changes["fps"] = None   # 0 / 빈 값 = 자동 (프로파일과 상한 중 작은 값)
+            try:
+                run = self.group.slots[index].run.updated(**changes)
+            except CameraError as e:
+                raise ServiceError(str(e)) from e
             if run.autosave and self.image_sink is None:
                 raise ServiceError("데이터셋 저장 기능이 연결되어 있지 않아 자동 저장을 켤 수 없습니다.")
-            self._saved.pop(index, None)
-            return self._group_call("configure_slot", index, run)
+            self.autosaver.reset(index)
+            return self._with_group(lambda g: g.configure_slot(index, run))
 
     def start_slots(self, indexes: list[int] | None = None) -> dict:
         """칸들을 실행한다 (None 이면 모든 칸). 칸마다 자기 시작 지연 뒤에 찍기 시작한다.
@@ -373,11 +383,8 @@ class MultiViewService:
             status().
         """
         with self._lock:
-            group = self._require_group()
-            targets = range(len(group.slots)) if indexes is None else [self._check_index(i) for i in indexes]
-            for i in targets:
-                self._group_call("start_slot", i)
-        return self.status()
+            targets = self._targets(indexes)
+            return self._with_group(lambda g: [g.start_slot(i) for i in targets])
 
     def stop_slots(self, indexes: list[int] | None = None) -> dict:
         """칸들을 멈춘다 (카메라는 열어 둔 채, None 이면 모든 칸).
@@ -389,14 +396,11 @@ class MultiViewService:
             status().
         """
         with self._lock:
-            group = self._require_group()
-            targets = range(len(group.slots)) if indexes is None else [self._check_index(i) for i in indexes]
-            for i in targets:
-                self._group_call("stop_slot", i)
-        return self.status()
+            targets = self._targets(indexes)
+            return self._with_group(lambda g: [g.stop_slot(i) for i in targets])
 
     def trigger(self, index: int) -> dict:
-        """칸 하나에 지금 한 장 찍기 신호를 보낸다 (수동·주기 모드).
+        """칸 하나에 지금 한 장 찍기 신호를 보낸다 (방식이 한 장 찍기를 허용할 때).
 
         인자:
             index: 칸 번호.
@@ -406,7 +410,7 @@ class MultiViewService:
         """
         with self._lock:
             self._check_index(index)
-        return self._group_call("trigger_slot", index)
+            return self._with_group(lambda g: g.trigger_slot(index))
 
     def set_view(self, layout: int | None = None, focus: int | None = None, selected: int | None = None) -> dict:
         """화면 배치를 바꾼다: 칸 수(자동 또는 1/2/4/6/8), 한 칸 크게 보기, 고른 칸 강조.
@@ -482,13 +486,11 @@ class MultiViewService:
             size = f"{slot.info.get('width')}x{slot.info.get('height')}" if slot.info else ""
             exp = slot.profile.acquisition.exposure_us if slot.profile else None
             detail = f"{fps:4.1f} fps · {size}" + (f" · {exp:g} µs" if exp else "") if slot.ok else ""
-            state = slot.state()
-            if state == "stopped":
-                detail = "정지 · " + RUN_MODES[slot.run.mode]
-            elif state == "waiting":
-                detail = f"시작까지 {max(0.0, slot.start_at - time.monotonic()):.1f}초 · " + RUN_MODES[slot.run.mode]
-            elif state == "running" and slot.run.mode != "continuous":
-                detail = f"{RUN_MODES[slot.run.mode]} · {slot.triggers}장 · {size}"
+            run = self.group.run_status(slot.index)
+            if run.state in ("stopped", "waiting"):
+                detail = run.text
+            elif run.state == "running" and run.can_trigger:   # 트리거로 찍는 칸은 장 수를 보여 준다
+                detail = f"{run.text} · {size}"
             out.append(TileLabel(title=f"{slot.index + 1} · {slot.device.get('name') or ''} · {slot.device.get('serial')}",
                                  detail=detail, error=slot.error, selected=self.selected == slot.index))
         return out
@@ -575,19 +577,19 @@ class MultiViewService:
             for i in targets:
                 slot = group.slots[i]
                 fid, img, recv_ns, cam_ts = slot.latest_frame_meta()
-                shots.append((slot, fid, img, recv_ns, cam_ts))
+                shots.append((slot, group.run_status(i), fid, img, recv_ns, cam_ts))
         group_id = uuid.uuid4().hex[:12]
         saved, skipped = [], []
         # 받은 시각(monotonic)을 벽시계 시각으로 바꾸는 기준
         wall_ns, mono_ns = time.time_ns(), time.monotonic_ns()
-        good = [s for s in shots if s[0].ok and s[2] is not None]
-        recvs = [s[3] for s in good if s[3]]
+        good = [s for s in shots if s[0].ok and s[3] is not None]
+        recvs = [s[4] for s in good if s[4]]
         spread_ms = round((max(recvs) - min(recvs)) / 1e6, 1) if len(recvs) > 1 else 0.0
-        for slot, fid, img, recv_ns, cam_ts in shots:   # 파일 쓰기는 잠금 밖에서 (화면 합성을 막지 않게)
+        for slot, run, fid, img, recv_ns, cam_ts in shots:   # 파일 쓰기는 잠금 밖에서 (화면 합성을 막지 않게)
             if not slot.ok or img is None:
                 skipped.append({"index": slot.index, "reason": slot.error or "영상 없음"})
                 continue
-            meta = self._frame_meta(slot, fid, recv_ns, cam_ts, group_id, note, (wall_ns, mono_ns))
+            meta = self._frame_meta(slot, run, fid, recv_ns, cam_ts, group_id, note, (wall_ns, mono_ns))
             meta["group_spread_ms"] = spread_ms
             saved.append({"index": slot.index, "item_id": self.image_sink(img, meta)})
         if not saved:
@@ -595,12 +597,13 @@ class MultiViewService:
         log.info("멀티 뷰 수집: %d장 (묶음 %s, 칸 사이 시각 차 %.1f ms)", len(saved), group_id, spread_ms)
         return {"group_id": group_id, "saved": saved, "skipped": skipped, "spread_ms": spread_ms}
 
-    def _frame_meta(self, slot, fid: int, recv_ns: int, cam_ts: int, group_id: str, note: str,
-                    clock: tuple[int, int]) -> dict[str, Any]:
+    def _frame_meta(self, slot: CameraSlot, run: RunStatus, fid: int, recv_ns: int, cam_ts: int, group_id: str,
+                    note: str, clock: tuple[int, int]) -> dict[str, Any]:
         """저장할 사진 한 장의 촬영 정보.
 
         인자:
-            slot: 칸 (CameraSlot).
+            slot: 칸.
+            run: 그 칸의 실행 상태 (실행 방식, 찍은 장 수).
             fid: 프레임 번호.
             recv_ns: PC 가 받은 시각 (time.monotonic_ns 기준).
             cam_ts: 카메라 타임스탬프 tick.
@@ -619,43 +622,42 @@ class MultiViewService:
                 "slot": slot.index, "device_id": slot.device.get("id"), "frame_id": fid,
                 "group_id": group_id, "simulated": bool(slot.device.get("placeholder")), "note": note[:300],
                 "frame_recv_ns": int(recv_ns), "camera_timestamp": int(cam_ts),
-                "run_mode": slot.run.mode, "trigger_count": slot.triggers,
+                "run_mode": run.mode, "trigger_count": run.triggers,
                 "calibration_version": self.calibration_lookup(serial) if self.calibration_lookup else None}
         if recv_ns:
             frame_wall = dt.datetime.fromtimestamp((wall_ns - (mono_ns - recv_ns)) / 1e9)
             meta["captured_at"] = frame_wall.isoformat(timespec="milliseconds")
         return meta
 
-    def _autosave_loop(self) -> None:
-        """자동 저장 스레드: '자동 저장'을 켠 칸에 새 프레임이 오면 데이터셋에 저장한다.
-        저장(PNG 쓰기)하는 동안 온 프레임은 건너뛰고 skipped 로 센다 (프레임이 쌓여 메모리가 늘지 않게).
+    def _autosave_group(self) -> MultiCamera | None:
+        """자동 저장기가 볼 묶음 (저장 기능이 연결되지 않았으면 None). 서비스 잠금 안에서 불린다.
+
+        반환:
+            MultiCamera 또는 None.
         """
-        while not self._stop.is_set():
-            todo = []
-            with self._lock:
-                group = self.group
-                if group is not None and self.image_sink is not None:
-                    for slot in group.slots:
-                        if not (slot.ok and slot.running and slot.run.autosave):
-                            continue
-                        fid, img, recv_ns, cam_ts = slot.latest_frame_meta()
-                        st = self._saved.setdefault(slot.index, {"last_fid": fid, "saved": 0, "skipped": 0, "error": None})
-                        if img is None or fid <= st["last_fid"]:
-                            continue
-                        st["skipped"] += max(0, fid - st["last_fid"] - 1)
-                        st["last_fid"] = fid
-                        todo.append((slot, st, fid, img, recv_ns, cam_ts))
-            for slot, st, fid, img, recv_ns, cam_ts in todo:   # 파일 쓰기는 잠금 밖에서
-                try:
-                    meta = self._frame_meta(slot, fid, recv_ns, cam_ts, f"auto-{slot.index + 1}",
-                                            "자동 저장", (time.time_ns(), time.monotonic_ns()))
-                    self.image_sink(img, meta)
-                    st["saved"] += 1
-                    st["error"] = None
-                except Exception as e:
-                    st["error"] = str(e)
-                    log.error("%d번 칸 자동 저장 실패: %s", slot.index + 1, e)
-            self._stop.wait(0.02)
+        return self.group if self.image_sink is not None else None
+
+    def _save_auto(self, slot: CameraSlot, fid: int, img: np.ndarray, recv_ns: int, cam_ts: int) -> None:
+        """자동 저장 한 장: 촬영 정보를 만들어 데이터셋에 쓴다 (자동 저장 스레드에서, 잠금 밖).
+
+        인자:
+            slot: 칸.
+            fid: 프레임 번호.
+            img: 사진.
+            recv_ns: PC 가 받은 시각 (time.monotonic_ns 기준).
+            cam_ts: 카메라 타임스탬프 tick.
+        """
+        sink = self.image_sink
+        if sink is None:
+            return
+        with self._lock:
+            group = self.group
+            run = group.run_status(slot.index) if group is not None else None
+        if run is None:
+            return
+        meta = self._frame_meta(slot, run, fid, recv_ns, cam_ts, f"auto-{slot.index + 1}", "자동 저장",
+                                (time.time_ns(), time.monotonic_ns()))
+        sink(img, meta)
 
     # ================================================================== 조회
     def snapshot_jpeg(self, index: int, width: int | None = None) -> bytes:
@@ -699,12 +701,12 @@ class MultiViewService:
             slots = []
             if group:
                 for s in group.slots:
-                    d = s.summary()
+                    d = group.slot_summary(s.index)
                     d["fps"] = round(self._fps.get(s.index, (0, 0, 0.0))[2], 1)
                     d["incomplete"] = int(getattr(s.cam, "incomplete_frames", 0)) if s.cam else 0
-                    sv = self._saved.get(s.index) or {}
-                    d["autosave_saved"], d["autosave_skipped"] = sv.get("saved", 0), sv.get("skipped", 0)
-                    d["autosave_error"] = sv.get("error")
+                    sv = self.autosaver.stats(s.index)
+                    d["autosave_saved"], d["autosave_skipped"] = sv["saved"], sv["skipped"]
+                    d["autosave_error"] = sv["error"]
                     slots.append(d)
             return {
                 "connected": group is not None, "fake": self.fake, "max_cameras": MAX_CAMERAS,
@@ -712,7 +714,7 @@ class MultiViewService:
                 "focus": self.focus, "selected": self.selected, "max_fps": self.max_fps,
                 "preview_fps": self.preview_fps, "display_fps": round(self.pub.fps, 1), "error": self.error,
                 "slots": slots, "profiles": list_profiles(self.config_dir),
-                "run_modes": RUN_MODES, "trigger_lines": list(TRIGGER_LINES), "tiles": self._tiles(cells, n),
+                "run_modes": {k: m.to_dict() for k, m in RUN_MODE_TYPES.items()}, "trigger_lines": list(TRIGGER_LINES), "tiles": self._tiles(cells, n),
             }
 
     def _tiles(self, cells: int, n: int) -> list[dict[str, Any]]:

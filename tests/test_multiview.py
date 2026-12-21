@@ -229,17 +229,17 @@ def test_multicamera_per_slot_run_control():
         group.configure_slot(1, RunSettings(mode="interval", interval_s=0.2, delay_s=0.6))
         group.configure_slot(2, RunSettings(mode="manual"))
         group.configure_slot(3, RunSettings(mode="continuous", fps=4))
-        assert [s.state() for s in group.slots] == ["stopped", "waiting", "running", "running"]
+        assert [group.run_status(i).state for i in range(4)] == ["stopped", "waiting", "running", "running"]
         assert group.slots[3].profile.acquisition.frame_rate == 4
         with pytest.raises(CameraError):
             group.trigger_slot(1)                                              # 시작 지연 중
         with pytest.raises(CameraError):
             group.trigger_slot(3)                                              # 연속 모드
         time.sleep(0.4)
-        assert group.slots[1].triggers == 0                                    # 아직 시작 전
+        assert group.run_status(1).triggers == 0                                    # 아직 시작 전
         before = [s.latest_frame()[0] for s in group.slots]
         time.sleep(0.9)
-        assert group.slots[1].state() == "running" and 3 <= group.slots[1].triggers <= 6
+        assert group.run_status(1).state == "running" and 3 <= group.run_status(1).triggers <= 6
         assert group.slots[2].latest_frame()[0] == before[2]                   # 수동: 누르기 전엔 그대로
         group.trigger_slot(2)
         time.sleep(0.3)
@@ -268,10 +268,12 @@ def test_multiview_run_api_and_autosave(tmp_path):
         ids = [d["id"] for d in practice_devices(2)]
         st = client.post("/api/multi/connect", json={"device_ids": ids}).json()
         assert [s["state"] for s in st["slots"]] == ["running", "running"]
-        assert len(st["tiles"]) == 2 and st["run_modes"]["interval"] == "주기 촬영"
+        assert len(st["tiles"]) == 2 and st["run_modes"]["interval"]["label"] == "주기 촬영"
+        assert [s["can_trigger"] for s in st["slots"]] == [False, False]
         assert 0 <= st["tiles"][1]["x"] < 1 and st["tiles"][1]["w"] < 0.5
         r = client.post("/api/multi/cameras/1/run", json={"mode": "manual", "autosave": True, "delay_s": 0})
         assert r.status_code == 200 and r.json()["slots"][1]["run"]["mode"] == "manual"
+        assert r.json()["slots"][1]["can_trigger"] and r.json()["slots"][1]["run_text"].startswith("수동")
         assert client.post("/api/multi/cameras/0/trigger").status_code == 400       # 연속 모드
         assert client.post("/api/multi/cameras/0/run", json={"mode": "continuous", "autosave": True}).status_code == 400
         for _ in range(2):
@@ -291,3 +293,39 @@ def test_multiview_run_api_and_autosave(tmp_path):
         st = client.post("/api/multi/start", json={"indexes": [0]}).json()
         assert [s["state"] for s in st["slots"]] == ["running", "stopped"]
         assert client.post("/api/multi/cameras/5/start").status_code == 400
+
+
+def test_run_modes_strategy():
+    """실행 방식 클래스: 등록, 화면용 정보, 주기 계산(밀린 주기 건너뛰기), 새 방식 추가 시 설정 검사."""
+    from core import RUN_MODE_TYPES, RunSettings, get_mode
+    from core.run_modes import RunMode, register_mode
+    assert list(RUN_MODE_TYPES) == ["continuous", "interval", "manual", "hardware"]
+    assert get_mode("manual").to_dict() == {"label": "수동 (한 장씩)", "fields": [], "can_trigger": True,
+                                            "allows_autosave": True}
+    iv, rs = get_mode("interval"), RunSettings(mode="interval", interval_s=2.0)
+    assert iv.first_trigger(10.0, rs) == 10.0
+    assert iv.next_trigger(10.0, 10.5, rs) == 12.0                              # 제때
+    assert iv.next_trigger(10.0, 15.0, rs) == 17.0                              # 밀린 주기는 건너뜀
+    assert get_mode("continuous").first_trigger(0, rs) is None
+    with pytest.raises(CameraError):
+        get_mode("nope")
+    assert RunSettings().updated(mode="manual", delay_s=1).mode == "manual"
+    with pytest.raises(CameraError):
+        RunSettings().updated(bogus=1)
+
+    @register_mode
+    class BurstMode(RunMode):
+        """시험용 방식: 소프트웨어 트리거, 자동 저장 불가."""
+        key, label = "test_burst", "시험"
+        allows_autosave = False
+
+        def apply(self, cam, settings, fps_caps):
+            """소프트웨어 트리거."""
+            cam.set_trigger("Software")
+
+    try:
+        assert RunSettings(mode="test_burst").validate().mode == "test_burst"
+        with pytest.raises(CameraError):
+            RunSettings(mode="test_burst", autosave=True).validate()
+    finally:
+        RUN_MODE_TYPES.pop("test_burst")
