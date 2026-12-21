@@ -196,7 +196,8 @@
     btn.disabled = false;
     if (!r) return;
     const skipped = r.skipped.map((x) => `${x.index + 1}번(${x.reason})`).join(", ");
-    $("#multiCaptureResult").textContent = `${r.saved.length}장 저장 (묶음 ${r.group_id})` + (skipped ? ` · 건너뜀: ${skipped}` : "");
+    const spread = r.saved.length > 1 ? ` · 칸 사이 시각 차 ${r.spread_ms} ms (동기 촬영 아님)` : "";
+    $("#multiCaptureResult").textContent = `${r.saved.length}장 저장 (묶음 ${r.group_id})${spread}` + (skipped ? ` · 건너뜀: ${skipped}` : "");
     toast(`${r.saved.length}장을 데이터셋에 저장했습니다`, true);
   };
 

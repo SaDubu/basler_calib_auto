@@ -32,6 +32,7 @@ from .schema import LabelSchema, SchemaError
 from .shapes import shape_from_dict
 from .workflow import STATES, Task
 
+IMAGE_ID_FILE = "image_ids.json"  # 사진 ID → COCO image id (한 번 정하면 바뀌지 않음)
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")  # 데이터셋으로 인정하는 사진 확장자
 _PART = re.compile(r"^[\w\-.]+$")  # 묶음·이름에 허용하는 글자 (경로 조작 방지)
 
@@ -418,8 +419,39 @@ class Dataset:
                 "status_names": STATES}
 
     # ------------------------------------------------------------------ 내보내기
+    def coco_image_ids(self, item_ids: list[str]) -> dict[str, int]:
+        """사진마다 COCO image id 를 정해 준다. 한 번 정한 번호는 image_ids.json 에 남겨서, 사진이 늘거나
+        내보낼 상태를 바꿔도 같은 사진은 언제나 같은 번호를 쓴다 (새 사진은 지금까지의 가장 큰 번호 + 1).
+
+        인자:
+            item_ids: 번호가 필요한 사진 ID 들.
+
+        반환:
+            {사진 ID: image id}.
+        """
+        path = self.root / IMAGE_ID_FILE
+        with self._lock:
+            ids: dict[str, int] = {}
+            if path.is_file():
+                try:
+                    ids = {str(k): int(v) for k, v in json.loads(path.read_text(encoding="utf-8")).items()}
+                except (ValueError, TypeError, AttributeError) as e:
+                    raise DatasetError(f"{IMAGE_ID_FILE} 를 읽지 못했습니다 (지우면 번호를 새로 매김): {e}") from e
+            nxt = max(ids.values(), default=0) + 1
+            added = False
+            for iid in item_ids:
+                if iid not in ids:
+                    ids[iid], nxt, added = nxt, nxt + 1, True
+            if added:
+                _write_json_atomic(path, ids)
+        return {iid: ids[iid] for iid in item_ids}
+
     def export_coco(self, statuses: tuple[str, ...] = ("done",)) -> dict[str, Any]:
         """COCO 형식(사진·라벨·카테고리)으로 내보낸다. 기본은 '완료' 상태 사진만.
+
+        - image id 는 coco_image_ids() 로 사진마다 고정한다 (내보낼 때마다 바뀌지 않음).
+        - 라벨 정의에 없는 카테고리(이름을 바꾸거나 지운 경우)의 라벨은 넣지 않고 info.skipped_labels 에 적는다.
+        - 라벨 파일이 깨진 사진은 넣지 않고 info.skipped_images 에 적는다 (나머지는 그대로 내보냄).
 
         인자:
             statuses: 넣을 상태들.
@@ -436,16 +468,31 @@ class Dataset:
             cats.append(entry)
         cat_id = {c.name: c.id for c in self.schema.categories}
         images, anns = [], []
-        for n, iid in enumerate(self.item_ids(), start=1):
-            ann = self.load(iid)
-            if ann.task.status not in statuses:
+        skipped_images: list[dict[str, str]] = []
+        skipped_labels: list[dict[str, Any]] = []
+        chosen: list[ImageAnnotation] = []
+        for iid in self.item_ids():
+            try:
+                ann = self.load(iid)
+            except DatasetError as e:
+                skipped_images.append({"item_id": iid, "reason": str(e)})
                 continue
-            images.append({"id": n, "file_name": f"images/{iid.split('/')[0]}/{ann.image}",
+            if ann.task.status in statuses:
+                chosen.append(ann)
+        image_ids = self.coco_image_ids([a.item_id for a in chosen])
+        for ann in chosen:
+            iid, n = ann.item_id, image_ids[ann.item_id]
+            images.append({"id": n, "file_name": f"images/{iid.split('/')[0]}/{ann.image}", "item_id": iid,
                            "width": ann.width, "height": ann.height, "capture": ann.capture})
             for lb in ann.labels:
+                if lb.get("category") not in cat_id:
+                    skipped_labels.append({"item_id": iid, "label_id": lb.get("id"), "category": lb.get("category"),
+                                           "reason": "라벨 정의에 없는 카테고리"})
+                    continue
                 shape = shape_from_dict(lb["shape"])
                 x, y, w, h = shape.bbox()
-                a: dict[str, Any] = {"id": len(anns) + 1, "image_id": n, "category_id": cat_id.get(lb["category"]),
+                a: dict[str, Any] = {"id": len(anns) + 1, "image_id": n, "category_id": cat_id[lb["category"]],
+                                     "label_id": lb.get("id"),
                                      "bbox": [x, y, w, h], "area": shape.area() or w * h, "iscrowd": 0,
                                      "attributes": lb.get("attributes", {})}
                 if shape.kind == "polygon":
@@ -456,5 +503,6 @@ class Dataset:
                 anns.append(a)
         return {"info": {"description": f"basler_calib_auto 데이터셋 ({self.root.name})",
                          "date_created": dt.datetime.now().isoformat(timespec="seconds"),
-                         "statuses": list(statuses)},
+                         "statuses": list(statuses), "skipped_images": skipped_images,
+                         "skipped_labels": skipped_labels},
                 "images": images, "annotations": anns, "categories": cats}

@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import threading
 import time
@@ -443,14 +444,16 @@ class MultiViewService:
     def capture(self, note: str = "", indexes: list[int] | None = None) -> dict:
         """정상인 칸들의 최신 원본 프레임을 데이터셋에 한꺼번에 저장한다 (같은 묶음 ID 로).
 
-        촬영 정보: 카메라 시리얼·모델·프로파일·노출·게인·픽셀 포맷, 칸 번호, 프레임 번호, 사용 중인 캘리브레이션 버전, 메모.
+        촬영 정보: 카메라 시리얼·모델·프로파일·노출·게인·픽셀 포맷, 칸 번호, 프레임 번호, 사용 중인 캘리브레이션 버전, 메모,
+        프레임 시각 (captured_at = 그 프레임을 PC 가 받은 시각, frame_recv_ns, camera_timestamp),
+        묶음 안 시각 차이 group_spread_ms (카메라끼리 동기 촬영이 아니라 각자 최신 프레임이므로 이 값만큼 어긋날 수 있다).
 
         인자:
             note: 메모 (선택).
             indexes: 저장할 칸 번호 (None 이면 정상인 칸 모두).
 
         반환:
-            {group_id, saved: [{index, item_id}], skipped: [{index, reason}]}.
+            {group_id, saved: [{index, item_id}], skipped: [{index, reason}], spread_ms}.
 
         예외:
             ServiceError: 연결이 없거나 저장 기능이 연결되지 않았거나 저장할 영상이 하나도 없을 때.
@@ -463,26 +466,35 @@ class MultiViewService:
             shots = []
             for i in targets:
                 slot = group.slots[i]
-                fid, img = slot.latest_frame()
-                shots.append((slot, fid, img))
+                fid, img, recv_ns, cam_ts = slot.latest_frame_meta()
+                shots.append((slot, fid, img, recv_ns, cam_ts))
         group_id = uuid.uuid4().hex[:12]
         saved, skipped = [], []
-        for slot, fid, img in shots:   # 파일 쓰기는 잠금 밖에서 (화면 합성을 막지 않게)
+        # 받은 시각(monotonic)을 벽시계 시각으로 바꾸는 기준
+        wall_ns, mono_ns = time.time_ns(), time.monotonic_ns()
+        good = [s for s in shots if s[0].ok and s[2] is not None]
+        recvs = [s[3] for s in good if s[3]]
+        spread_ms = round((max(recvs) - min(recvs)) / 1e6, 1) if len(recvs) > 1 else 0.0
+        for slot, fid, img, recv_ns, cam_ts in shots:   # 파일 쓰기는 잠금 밖에서 (화면 합성을 막지 않게)
             if not slot.ok or img is None:
                 skipped.append({"index": slot.index, "reason": slot.error or "영상 없음"})
                 continue
+            frame_wall = dt.datetime.fromtimestamp((wall_ns - (mono_ns - recv_ns)) / 1e9) if recv_ns else None
             serial = str(slot.info.get("serial") or slot.device.get("serial"))
             acq = slot.profile.acquisition
             meta = {"camera_serial": serial, "camera_model": slot.info.get("model"), "profile": slot.profile.name,
                     "exposure_us": acq.exposure_us, "gain_db": acq.gain_db, "pixel_format": acq.pixel_format,
                     "slot": slot.index, "device_id": slot.device.get("id"), "frame_id": fid,
                     "group_id": group_id, "simulated": bool(slot.device.get("placeholder")), "note": note[:300],
+                    "frame_recv_ns": int(recv_ns), "camera_timestamp": int(cam_ts), "group_spread_ms": spread_ms,
                     "calibration_version": self.calibration_lookup(serial) if self.calibration_lookup else None}
+            if frame_wall is not None:
+                meta["captured_at"] = frame_wall.isoformat(timespec="milliseconds")
             saved.append({"index": slot.index, "item_id": self.image_sink(img, meta)})
         if not saved:
             raise ServiceError("저장할 영상이 없습니다 (" + ", ".join(f"{s['index'] + 1}번: {s['reason']}" for s in skipped) + ")")
-        log.info("멀티 뷰 수집: %d장 (묶음 %s)", len(saved), group_id)
-        return {"group_id": group_id, "saved": saved, "skipped": skipped}
+        log.info("멀티 뷰 수집: %d장 (묶음 %s, 칸 사이 시각 차 %.1f ms)", len(saved), group_id, spread_ms)
+        return {"group_id": group_id, "saved": saved, "skipped": skipped, "spread_ms": spread_ms}
 
     # ================================================================== 조회
     def snapshot_jpeg(self, index: int, width: int | None = None) -> bytes:

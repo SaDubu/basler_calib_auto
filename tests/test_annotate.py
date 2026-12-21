@@ -186,6 +186,7 @@ def test_multiview_capture_to_dataset_and_web_flow(ann_client):
     cap = one["annotation"]["capture"]
     assert cap["camera_serial"] == "FAKE-0001" and cap["note"] == "첫 묶음" and cap["group_id"] == r.json()["group_id"]
     assert cap["profile"] and cap["exposure_us"] and one["can_edit"] and "submit" in one["actions"]
+    assert cap["frame_recv_ns"] > 0 and cap["group_spread_ms"] >= 0 and r.json()["spread_ms"] == cap["group_spread_ms"]
     jpg = client.get(path + "/image.jpg?w=400")
     assert jpg.status_code == 200 and jpg.content[:2] == b"\xff\xd8"
     # 라벨 저장 (틀린 라벨은 400)
@@ -340,3 +341,39 @@ def test_web_conflict_409_and_people_rules(tmp_path):
         assert r.status_code == 200 and r.json()["annotation"]["task"]["assignee"] == "lee"
         login(client, "lee")
         assert client.put(path + "/labels", json={"labels": []}).status_code == 200
+
+
+def test_coco_ids_stable_and_bad_entries_skipped(tmp_path):
+    """COCO image id 는 사진마다 고정되고, 정의에 없는 카테고리 라벨과 깨진 라벨 파일은 빼고 이유를 남긴다."""
+    ds = _dataset(tmp_path)
+    img = np.zeros((100, 120), np.uint8)
+
+    def finish(iid, labels):
+        """라벨을 달고 완료 상태까지 보낸다."""
+        ds.save_labels(iid, labels, "kim", "worker")
+        for act, who, role in (("submit", "kim", "worker"), ("approve1", "p", "reviewer"), ("approve2", "q", "reviewer")):
+            ds.transition(iid, act, who, role)
+
+    b = ds.add_image(img, {}, group="g2", name="b")
+    finish(b, [BOX])
+    first = ds.export_coco()
+    id_b = first["images"][0]["id"]
+    a = ds.add_image(img, {}, group="g1", name="a")      # 이름 순으로 앞에 오는 새 사진
+    finish(a, [BOX, POLY])
+    second = ds.export_coco()
+    ids = {im["item_id"]: im["id"] for im in second["images"]}
+    assert ids[b] == id_b and ids[a] != id_b                 # 먼저 있던 사진의 번호는 그대로
+    assert all(x["image_id"] in ids.values() for x in second["annotations"])
+    # 라벨 정의에서 카테고리가 사라진 라벨은 빠지고 이유가 남는다 (category_id 가 null 로 나가지 않음)
+    jp = ds.images_dir / "g1" / "a.json"
+    d = json.loads(jp.read_text(encoding="utf-8"))
+    d["labels"][1]["category"] = "옛이름"
+    jp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    third = ds.export_coco()
+    assert all(x["category_id"] is not None for x in third["annotations"])
+    assert [x["category"] for x in third["info"]["skipped_labels"]] == ["옛이름"]
+    # 라벨 파일이 깨진 사진이 있어도 나머지는 내보낸다
+    (ds.images_dir / "g2" / "b.json").write_text("{깨짐", encoding="utf-8")
+    fourth = ds.export_coco()
+    assert [im["item_id"] for im in fourth["images"]] == [a]
+    assert fourth["info"]["skipped_images"][0]["item_id"] == b

@@ -74,6 +74,17 @@ class CameraSlot:
             return 0, None
         return self.cam.latest_frame()
 
+    def latest_frame_meta(self) -> tuple[int, np.ndarray | None, int, int]:
+        """이 칸 카메라의 최신 프레임과 그 시각 (여러 칸을 함께 저장할 때 시각 차이 기록용).
+
+        반환:
+            (프레임 번호, 이미지, PC 수신 시각 ns (time.monotonic_ns 기준), 카메라 타임스탬프 tick).
+            카메라가 없으면 (0, None, 0, 0).
+        """
+        if self.cam is None:
+            return 0, None, 0, 0
+        return self.cam.latest_frame_meta()
+
     def summary(self) -> dict[str, Any]:
         """화면(JSON)에 보낼 칸 정보.
 
