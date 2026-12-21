@@ -178,6 +178,7 @@
   };
   $("#multiApply").onclick = () => {
     if (state?.selected === null || state?.selected === undefined) return;
+    // 입력 칸 값을 숫자로 (비었거나 숫자가 아니면 null)
     const num = (q) => { const v = parseFloat($(q).value); return Number.isFinite(v) ? v : null; };
     slotKey = "";
     command(`/cameras/${state.selected}`, { exposure_us: num("#multiExposure"), gain_db: num("#multiGain") },

@@ -127,6 +127,7 @@ def _save_stereo_version(results, passed):
     import json
 
     def write(d, ts):
+        """결과 폴더에 시험용 stereo.yaml·report.json 을 쓴다 (d: 버전 폴더, ts: 시각 문자열)."""
         (d / "stereo.yaml").write_text(f"T: [1, 2, {int(passed)}]\n", encoding="utf-8")
         (d / "report.json").write_text(json.dumps({"passed": passed}), encoding="utf-8")
     return save_version(results, "rig", write)
@@ -188,6 +189,7 @@ def test_stereo_copy_preserves_manifest(tmp_path, existing):
     results = tmp_path / "results"
 
     def write_files(folder, timestamp):
+        """결과 폴더에 이름만 적힌 시험용 파일 4개를 쓴다 (folder: 버전 폴더, timestamp: 시각 문자열)."""
         for name in ("stereo.yaml", "report.json", "left.yaml", "right.yaml"):
             (folder / name).write_text(name, encoding="utf-8")
 

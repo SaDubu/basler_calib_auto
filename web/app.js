@@ -372,6 +372,7 @@ function errorChart(perView, thr, removed, label = "사진", unit = "장") {
   const n = names.length + Object.keys(removed).length;
   const bw = pw / n;
   const y = (v) => T + ph - (v / ymax) * ph;
+  // 막대 하나를 그린다 (x: 가로 위치, v: 값, cls: 색 구분 클래스, label: 아래 글자)
   const bar = (x, v, cls, label) => {
     const h = Math.max(1, (v / ymax) * ph), w = Math.max(2, bw - 2), r = Math.min(4, w / 2);
     const x0 = x + 1, y0 = T + ph - h;
@@ -489,6 +490,7 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
   if (count("holdout")) parts.push(`검증용 ${count("holdout")}`);
   if (count("removed")) parts.push(`제외 ${count("removed")}`);
   const unit = stereo ? "쌍" : "장";
+  // 사진(쌍)의 오차를 글자로 (it: 목록 항목, 스테레오는 왼쪽/오른쪽 두 값)
   const errText = (it) => {
     const e = it.error_px ?? it.removed_error_px;
     if (Array.isArray(e)) return `L ${fmt(e[0])} · R ${fmt(e[1])} px`;
@@ -516,6 +518,7 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
     const boxes = [...box.querySelectorAll(".pick input")];
     const go = box.querySelector(".go-recapture");
     const picked = () => boxes.filter((b) => b.checked).map((b) => b.dataset.name);
+    // 체크한 수에 맞춰 "다시 찍기" 버튼 글자와 사용 가능 여부를 바꾼다
     const refresh = () => {
       const n = picked().length;
       go.disabled = !n;
@@ -523,6 +526,7 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
     };
     box.querySelectorAll(".pick").forEach((el) => { el.onclick = (e) => e.stopPropagation(); });
     boxes.forEach((b) => { b.onchange = refresh; });
+    // 오차 큰 순으로 고를 때 쓰는 값 (스테레오는 두 값 중 큰 쪽)
     const worst = (it) => {
       const e = it.error_px ?? it.removed_error_px;
       return Array.isArray(e) ? Math.max(...e) : (typeof e === "number" ? e : -1);
@@ -543,12 +547,14 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
       if (r) document.querySelector(`.tab[data-tab="${liveTab}"]`).click();
     };
   }
+  // i 번째 사진을 크게 보는 창을 연다
   const open = (i) => {
     const shown = items.filter((it) => it.available);
     if (!shown.length) return;
     let k = Math.max(0, shown.indexOf(items[i]));
     const ov = document.createElement("div");
     ov.className = "shot-viewer";
+    // 크게 보기 창에 지금 사진과 설명을 그린다
     const draw = () => {
       const it = shown[k];
       const [label, cls] = SHOT_STATUS[it.status] || [it.status, "warn"];
@@ -557,11 +563,13 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
         <img src="${src(it, stereo ? 2400 : 1800)}" alt="${esc(it.name)}">`;
       ov.querySelector(".close").onclick = close;
     };
+    // 크게 보기 창의 키 처리 (←/→ 넘기기, Esc 닫기)
     const key = (e) => {
       if (e.key === "Escape") close();
       else if (e.key === "ArrowRight") { k = (k + 1) % shown.length; draw(); }
       else if (e.key === "ArrowLeft") { k = (k - 1 + shown.length) % shown.length; draw(); }
     };
+    // 크게 보기 창을 닫고 키 처리를 뗀다
     function close() { document.removeEventListener("keydown", key); ov.remove(); }
     ov.onclick = (e) => { if (e.target === ov) close(); };
     document.addEventListener("keydown", key);
