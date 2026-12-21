@@ -9,7 +9,7 @@ from urllib.parse import quote
 from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
-from .service import ConfirmRequired, ServiceError
+from .service import ConfirmRequired, ConflictError, ServiceError
 
 log = logging.getLogger(__name__)
 NO_STORE = {"Cache-Control": "no-store"}
@@ -20,7 +20,7 @@ def call_service(fn, *args, **kwargs):
     """서비스 예외를 사용자에게 보여줄 HTTP 상태와 문구로 변환한다."""
     try:
         return fn(*args, **kwargs)
-    except ConfirmRequired as e:
+    except (ConfirmRequired, ConflictError) as e:
         raise HTTPException(409, str(e)) from e
     except ServiceError as e:
         raise HTTPException(400, str(e)) from e

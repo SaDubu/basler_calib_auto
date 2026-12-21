@@ -56,6 +56,10 @@ class ConfirmRequired(ServiceError):
     """사용자 확인이 필요한 동작 (웹 API 에서 409). 같은 요청을 force=True 로 다시 보내면 진행한다."""
 
 
+class ConflictError(ServiceError):
+    """연 뒤에 다른 사람이 먼저 바꿔서 저장을 거절할 때 (웹 API 에서 409). 다시 불러온 뒤 고친다."""
+
+
 
 class CalibService:
     """웹 서버의 중심 객체. 카메라를 단독으로 열고, 처리 스레드가 프레임마다 판정·화면 그리기·JPEG 인코딩을 하며,

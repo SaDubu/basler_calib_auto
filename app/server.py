@@ -70,16 +70,19 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
 
     # 라벨링 데이터셋: 멀티 뷰 '데이터셋에 저장' 이 여기로 사진을 넣는다
     app_cfg = load_app_config(svc.config_dir)
-    if annotation_service is None:
-        ds_dir = svc.data_root / ((app_cfg.get("annotation") or {}).get("dataset_dir") or DEFAULT_DATASET_DIR)  # 절대 경로면 그대로
-        annotation_service = AnnotationService(config_dir=svc.config_dir, dataset_dir=ds_dir)
-    multi.image_sink = annotation_service.add_image
-    multi.calibration_lookup = svc.results_repo.active
-
     # 로그인 (기본은 꺼짐 → 모두 'local' 관리자로 동작)
     if auth is None:
         enabled = bool((app_cfg.get("auth") or {}).get("enabled", False))
         auth = Auth(UserStore(svc.data_root / "users.json"), svc.data_root / ".auth_secret", enabled=enabled)
+    if annotation_service is None:
+        ann_cfg = app_cfg.get("annotation") or {}
+        ds_dir = svc.data_root / (ann_cfg.get("dataset_dir") or DEFAULT_DATASET_DIR)  # 절대 경로면 그대로
+        # 사람 구분 규칙(작업자 지정, 자기 작업 승인 금지, 1차·2차 분리)은 로그인을 켰을 때만 의미가 있다
+        enforce = auth.enabled and bool(ann_cfg.get("separate_people", True))
+        annotation_service = AnnotationService(config_dir=svc.config_dir, dataset_dir=ds_dir, enforce_people=enforce,
+                                               user_names=lambda: [u["name"] for u in auth.store.list()])
+    multi.image_sink = annotation_service.add_image
+    multi.calibration_lookup = svc.results_repo.active
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

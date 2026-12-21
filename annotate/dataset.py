@@ -44,6 +44,10 @@ class ItemNotFoundError(DatasetError):
     """사진이 없을 때 (웹에서는 404)."""
 
 
+class ConflictError(DatasetError):
+    """연 뒤에 다른 사람이 먼저 저장해서 내용이 바뀌었을 때 (웹에서는 409). 다시 불러와서 고친다."""
+
+
 @dataclass
 class ImageAnnotation:
     """사진 한 장의 라벨·작업 상태·촬영 정보 (JSON 파일 하나)."""
@@ -54,6 +58,8 @@ class ImageAnnotation:
     capture: dict[str, Any] = field(default_factory=dict)  # 촬영 정보 (카메라 시리얼, 프로파일, 노출, 캘리브레이션 버전 등)
     labels: list[dict[str, Any]] = field(default_factory=list)  # [{id, category, shape, attributes, by, at}]
     task: Task = field(default_factory=Task)  # 작업 상태
+    revision: int = 0  # 저장할 때마다 1씩 늘어나는 번호 (동시 저장 충돌 확인용)
+    saved_by: str | None = None  # 마지막으로 저장한 사람
 
     def to_dict(self) -> dict[str, Any]:
         """JSON 저장용 dict.
@@ -62,7 +68,8 @@ class ImageAnnotation:
             dict.
         """
         return {"version": 1, "item_id": self.item_id, "image": self.image, "width": self.width,
-                "height": self.height, "capture": self.capture, "labels": self.labels, "task": self.task.to_dict()}
+                "height": self.height, "capture": self.capture, "labels": self.labels, "task": self.task.to_dict(),
+                "revision": self.revision, "saved_by": self.saved_by}
 
     @classmethod
     def from_dict(cls, item_id: str, d: dict[str, Any]) -> "ImageAnnotation":
@@ -77,7 +84,8 @@ class ImageAnnotation:
         """
         return cls(item_id=item_id, image=str(d.get("image")), width=int(d.get("width") or 0),
                    height=int(d.get("height") or 0), capture=dict(d.get("capture") or {}),
-                   labels=list(d.get("labels") or []), task=Task.from_dict(d.get("task")))
+                   labels=list(d.get("labels") or []), task=Task.from_dict(d.get("task")),
+                   revision=int(d.get("revision") or 0), saved_by=d.get("saved_by"))
 
     def summary(self) -> dict[str, Any]:
         """목록 한 줄용 요약.
@@ -104,18 +112,23 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
 
 
 class Dataset:
-    """데이터셋 폴더 하나. 저장은 잠금으로 한 번에 하나씩 한다 (여러 사람이 동시에 저장해도 안전)."""
+    """데이터셋 폴더 하나. 저장은 잠금으로 한 번에 하나씩 한다 (여러 사람이 동시에 저장해도 파일이 깨지지 않음).
+    저장·상태 변경 때 revision 을 주면, 연 뒤에 다른 사람이 먼저 저장했는지 확인해서 덮어쓰지 않는다 (ConflictError).
+    """
 
-    def __init__(self, root: str | Path, schema: LabelSchema):
+    def __init__(self, root: str | Path, schema: LabelSchema, enforce_people: bool = False):
         """루트 폴더와 라벨 정의를 정한다 (폴더가 없으면 만든다).
 
         인자:
             root: 데이터셋 루트 폴더.
             schema: 라벨 정의.
+            enforce_people: True 면 사람 구분 규칙(작업자 지정, 자기 작업 승인 금지, 1차·2차 분리)을 적용한다.
+                로그인을 켰을 때만 True 로 쓴다 (workflow 모듈 설명 참고).
         """
         self.root = Path(root)  # 데이터셋 루트
         self.images_dir = self.root / "images"  # 사진 폴더
         self.schema = schema  # 라벨 정의
+        self.enforce_people = enforce_people  # 사람 구분 규칙 적용 여부
         self._lock = threading.RLock()  # 파일 쓰기 보호
         self.images_dir.mkdir(parents=True, exist_ok=True)
 
@@ -206,13 +219,33 @@ class Dataset:
             raise DatasetError(f"사진을 읽지 못했습니다: {item_id}")
         return ImageAnnotation(item_id=item_id, image=img_path.name, width=img.shape[1], height=img.shape[0])
 
-    def _save(self, ann: ImageAnnotation) -> None:
-        """라벨 정보를 JSON 으로 저장한다.
+    def _save(self, ann: ImageAnnotation, user: str | None = None) -> None:
+        """라벨 정보를 JSON 으로 저장한다 (저장 번호 revision 을 1 늘린다).
 
         인자:
             ann: 저장할 내용.
+            user: 저장하는 사람 (None 이면 그대로 둠).
         """
+        ann.revision += 1
+        if user:
+            ann.saved_by = user
         _write_json_atomic(self._json_path(ann.item_id), ann.to_dict())
+
+    @staticmethod
+    def _check_revision(ann: ImageAnnotation, revision: int | None) -> None:
+        """화면이 연 저장 번호와 지금 파일의 저장 번호가 같은지 확인한다 (None 이면 확인하지 않음).
+
+        인자:
+            ann: 지금 파일 내용.
+            revision: 화면이 연 저장 번호.
+
+        예외:
+            ConflictError: 그사이 다른 사람이 저장했을 때.
+        """
+        if revision is not None and int(revision) != ann.revision:
+            who = ann.saved_by or "다른 사람"
+            raise ConflictError(f"연 뒤에 {who} 님이 먼저 저장했습니다. 다시 불러온 뒤 고쳐 주세요 "
+                                f"(연 번호 {revision}, 지금 {ann.revision}).")
 
     def add_image(self, image: np.ndarray, capture: dict[str, Any] | None = None, group: str | None = None,
                   name: str | None = None) -> str:
@@ -251,7 +284,8 @@ class Dataset:
             self._save(ann)
         return item_id
 
-    def save_labels(self, item_id: str, labels: list[dict[str, Any]], user: str, role: str) -> ImageAnnotation:
+    def save_labels(self, item_id: str, labels: list[dict[str, Any]], user: str, role: str,
+                    revision: int | None = None) -> ImageAnnotation:
         """라벨 목록을 통째로 저장한다 (정의로 검사, 작업 상태 갱신).
 
         인자:
@@ -259,17 +293,20 @@ class Dataset:
             labels: [{id?, category, shape, attributes}] 목록.
             user: 저장하는 사람.
             role: 역할.
+            revision: 화면이 연 저장 번호 (None 이면 확인하지 않음). 다르면 ConflictError.
 
         반환:
             저장된 ImageAnnotation.
 
         예외:
             DatasetError / SchemaError / WorkflowError: 라벨이 틀리거나 지금 고칠 수 없을 때.
+            ConflictError: 연 뒤에 다른 사람이 먼저 저장했을 때.
         """
         if not isinstance(labels, list):
             raise DatasetError("labels 는 목록이어야 합니다.")
         with self._lock:
             ann = self.load(item_id)
+            self._check_revision(ann, revision)
             now = dt.datetime.now().isoformat(timespec="seconds")
             old = {lb.get("id"): lb for lb in ann.labels}
             clean = []
@@ -286,12 +323,13 @@ class Dataset:
                     and prev.get("shape") == shape.to_dict() and prev.get("attributes", {}) == attrs
                 clean.append({"id": lid, "category": lb["category"], "shape": shape.to_dict(), "attributes": attrs,
                               "by": prev.get("by") if same else user, "at": prev.get("at") if same else now})
-            ann.task.note_edit(user, role)
+            ann.task.note_edit(user, role, self.enforce_people)
             ann.labels = clean
-            self._save(ann)
+            self._save(ann, user)
             return ann
 
-    def transition(self, item_id: str, action: str, user: str, role: str, comment: str = "") -> ImageAnnotation:
+    def transition(self, item_id: str, action: str, user: str, role: str, comment: str = "",
+                   revision: int | None = None) -> ImageAnnotation:
         """작업 상태를 바꾼다 (검수 요청, 승인, 반려 등).
 
         인자:
@@ -300,17 +338,45 @@ class Dataset:
             user: 사용자.
             role: 역할.
             comment: 메모 (반려 이유 등).
+            revision: 화면이 연 저장 번호 (None 이면 확인하지 않음). 다르면 ConflictError.
 
         반환:
             바뀐 ImageAnnotation.
 
         예외:
             WorkflowError: 허용되지 않은 변경.
+            ConflictError: 연 뒤에 다른 사람이 먼저 저장했을 때 (본 내용과 다른 것을 승인하지 않게).
         """
         with self._lock:
             ann = self.load(item_id)
-            ann.task.apply(action, user, role, comment)
-            self._save(ann)
+            self._check_revision(ann, revision)
+            ann.task.apply(action, user, role, comment, self.enforce_people)
+            self._save(ann, user)
+            return ann
+
+    def assign(self, item_id: str, assignee: str | None, user: str, role: str,
+               revision: int | None = None) -> ImageAnnotation:
+        """작업자를 바꾸거나 비운다 (관리자만).
+
+        인자:
+            item_id: 사진 ID.
+            assignee: 새 작업자 이름 (None/'' = 비우기).
+            user: 바꾸는 사람.
+            role: 역할.
+            revision: 화면이 연 저장 번호 (None 이면 확인하지 않음).
+
+        반환:
+            바뀐 ImageAnnotation.
+
+        예외:
+            WorkflowError: 관리자가 아닐 때.
+            ConflictError: 연 뒤에 다른 사람이 먼저 저장했을 때.
+        """
+        with self._lock:
+            ann = self.load(item_id)
+            self._check_revision(ann, revision)
+            ann.task.assign(assignee, user, role)
+            self._save(ann, user)
             return ann
 
     # ------------------------------------------------------------------ 목록·진행 현황

@@ -504,9 +504,11 @@
       ["프로파일", cap.profile], ["노출·게인", cap.exposure_us != null && `${cap.exposure_us} µs · ${cap.gain_db} dB`],
       ["촬영", cap.captured_at], ["캘리브레이션", cap.calibration_version], ["메모", cap.note], ["작업자", a.task.assignee]];
     $("#annInfo").innerHTML = rows.filter((r) => r[1]).map((r) => `<dt>${r[0]}</dt><dd>${esc(r[1])}</dd>`).join("");
-    $("#annActions").innerHTML = cur.actions.map((act) =>
+    $("#annActions").innerHTML = (cur.actions.map((act) =>
       `<button data-act="${esc(act)}" class="${act === "reject" ? "" : "primary"}">${esc(info.actions[act] || act)}</button>`).join("")
-      || `<span class="note">내 역할(${esc(info.role_name)})로 지금 할 동작이 없습니다.</span>`;
+      || `<span class="note">내 역할(${esc(info.role_name)})로 지금 할 동작이 없습니다.</span>`) +
+      (cur.edit_block ? `<div class="note">${esc(cur.edit_block)}</div>` : "") +
+      (cur.can_assign ? `<button data-assign="1" title="작업자를 다른 사람으로 바꾸거나 비웁니다">작업자 바꾸기</button>` : "");
     $("#annHistory").innerHTML = a.task.history.slice().reverse().map((h) =>
       `<li><span class="note">${esc(h.at)}</span> ${esc(h.user)} · ${esc(info.actions[h.action] || h.action)} ` +
       `(${esc(info.states[h.from] || h.from)} → ${esc(info.states[h.to] || h.to)})${h.comment ? `<br>${esc(h.comment)}` : ""}</li>`).join("")
@@ -514,19 +516,46 @@
     document.querySelectorAll("#tab-annotate .tool").forEach((b) => (b.disabled = !editable() && b.dataset.tool !== "select"));
   }
 
+  // 다른 사람이 먼저 저장해서 거절됐을 때(409): 알리고, 원하면 최신 내용으로 다시 불러온다.
+  //   e: api() 가 던진 오류
+  //   반환: 409 였으면 true
+  async function handleConflict(e) {
+    if (e.status !== 409 || !cur) return false;
+    toast(e.message);
+    if (confirm(e.message + "\n\n최신 내용으로 다시 불러올까요? (저장하지 않은 내 변경은 사라집니다)")) {
+      dirty = false;
+      await openItem(cur.annotation.item_id);
+      loadItems();
+    }
+    return true;
+  }
+
+  // 작업자 바꾸기 (관리자만): 이름을 묻고 서버에 보낸다. 비우면 작업자 지정을 푼다.
+  async function assignItem() {
+    const name = prompt("새 작업자 이름 (비우면 작업자 지정을 풉니다)", cur.annotation.task.assignee || "");
+    if (name === null) return;
+    try {
+      cur = await api(itemPath(cur.annotation.item_id) + "/assign", { method: "POST", body: { assignee: name.trim() || null, revision: cur.annotation.revision } });
+      toast(`작업자: ${cur.annotation.task.assignee || "(없음)"}`, true);
+      afterLoad(false);
+      loadItems();
+    } catch (e) { if (!(await handleConflict(e))) toast(e.message); }
+  }
+
   $("#annActions").onclick = async (ev) => {
+    if (ev.target.closest("button[data-assign]") && cur) return assignItem();
     const b = ev.target.closest("button[data-act]");
     if (!b || !cur) return;
     const action = b.dataset.act, comment = $("#annComment").value.trim();
     if (action === "reject" && !comment) return toast("반려 이유를 메모에 적어 주세요.");
     if (dirty && !(await save())) return;   // 저장 안 된 라벨은 먼저 저장
     try {
-      cur = await api(itemPath(cur.annotation.item_id) + "/action", { method: "POST", body: { action, comment } });
+      cur = await api(itemPath(cur.annotation.item_id) + "/action", { method: "POST", body: { action, comment, revision: cur.annotation.revision } });
       $("#annComment").value = "";
       toast(`${info.actions[action] || action}: ${cur.status_name}`, true);
       afterLoad(false);
       loadItems();
-    } catch (e) { toast(e.message); }
+    } catch (e) { if (!(await handleConflict(e))) toast(e.message); }
   };
 
   // ================================================================== 저장·불러오기
@@ -534,7 +563,8 @@
   //   반환: 성공하면 true
   async function save() {
     if (!cur || !editable() || !dirty) return true;
-    const body = { labels: labels.map((lb) => ({ id: lb.id.startsWith("tmp") ? null : lb.id, category: lb.category, shape: lb.shape, attributes: lb.attributes })) };
+    const body = { labels: labels.map((lb) => ({ id: lb.id.startsWith("tmp") ? null : lb.id, category: lb.category, shape: lb.shape, attributes: lb.attributes })),
+      revision: cur.annotation.revision };   // 연 뒤에 다른 사람이 저장했으면 서버가 409 로 거절한다
     try {
       cur = await api(itemPath(cur.annotation.item_id) + "/labels", { method: "PUT", body });
       $("#annSaveNote").textContent = "";
@@ -544,7 +574,7 @@
       return true;
     } catch (e) {
       $("#annSaveNote").textContent = e.message;
-      toast(e.message);
+      if (!(await handleConflict(e))) toast(e.message);
       return false;
     }
   }

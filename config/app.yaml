@@ -26,6 +26,7 @@ multiview:
 annotation:
   dataset_dir: dataset          # 데이터셋 폴더 (data_dir 기준, 절대 경로도 가능). 사진 images/<묶음>/<이름>.png + 같은 이름 .json
   schema: default               # 라벨 정의 config/labels/<이름>.yaml (카테고리·도형·속성)
+  separate_people: true         # 로그인을 켰을 때: 다른 사람이 맡은 사진 고치기 금지, 자기 작업 승인 금지, 1차·2차 승인자 분리
 
 # 로그인과 역할 (작업자 worker / 검수자 reviewer / 관리자 admin)
 # false 면 로그인 없이 모두 관리자로 동작한다 (혼자 이 PC 에서 쓸 때).

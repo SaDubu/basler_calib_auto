@@ -15,12 +15,20 @@ from .web_responses import NO_STORE, call_service
 class LabelsBody(BaseModel):
     """요청 본문: 라벨 목록 전체."""
     labels: list[dict[str, Any]]  # [{id?, category, shape, attributes}]
+    revision: int | None = None  # 화면이 연 저장 번호 (다르면 409: 그사이 다른 사람이 저장함)
 
 
 class ActionBody(BaseModel):
     """요청 본문: 작업 상태 변경."""
     action: str  # start / submit / approve1 / approve2 / reject
     comment: str = ""  # 메모 (반려 이유는 필수)
+    revision: int | None = None  # 화면이 연 저장 번호 (다르면 409)
+
+
+class AssignBody(BaseModel):
+    """요청 본문: 작업자 바꾸기 (관리자만)."""
+    assignee: str | None = None  # 새 작업자 이름 (None/'' = 비우기)
+    revision: int | None = None  # 화면이 연 저장 번호 (다르면 409)
 
 
 def annotate_router(svc) -> APIRouter:
@@ -100,7 +108,7 @@ def annotate_router(svc) -> APIRouter:
         반환:
             저장 후 item().
         """
-        return call_service(svc.save_labels, f"{group}/{name}", body.labels, current_user(request))
+        return call_service(svc.save_labels, f"{group}/{name}", body.labels, current_user(request), body.revision)
 
     @router.post("/api/annotate/items/{group}/{name}/action")
     def action(group: str, name: str, body: ActionBody, request: Request):
@@ -115,7 +123,23 @@ def annotate_router(svc) -> APIRouter:
         반환:
             바꾼 뒤 item().
         """
-        return call_service(svc.act, f"{group}/{name}", body.action, current_user(request), body.comment)
+        return call_service(svc.act, f"{group}/{name}", body.action, current_user(request), body.comment,
+                            body.revision)
+
+    @router.post("/api/annotate/items/{group}/{name}/assign")
+    def assign(group: str, name: str, body: AssignBody, request: Request):
+        """작업자를 바꾸거나 비운다 (관리자만).
+
+        인자:
+            group: 묶음.
+            name: 이름.
+            body: 요청 본문.
+            request: 요청.
+
+        반환:
+            바꾼 뒤 item().
+        """
+        return call_service(svc.assign, f"{group}/{name}", body.assignee, current_user(request), body.revision)
 
     @router.get("/api/annotate/export/coco.json")
     def export(statuses: str = "done"):

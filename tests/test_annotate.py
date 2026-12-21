@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from annotate import (BBox, Dataset, Keypoints, LabelSchema, Polygon, SchemaError, ShapeError, Task, WorkflowError,
+from annotate import (BBox, ConflictError, Dataset, Keypoints, LabelSchema, Polygon, SchemaError, ShapeError, Task, WorkflowError,
                       load_schema, shape_from_dict)
 from app.annotate_service import AnnotationService
 from app.auth import Auth, AuthError, UserStore
@@ -241,3 +241,102 @@ def test_login_required_when_enabled(tmp_path):
         r = client.post(path + "/action", json={"action": "approve1"})
         assert r.status_code == 200 and r.json()["annotation"]["task"]["history"][-1]["user"] == "park"
         assert client.put(path + "/labels", json={"labels": []}).status_code == 400   # 검수 중 잠김
+
+
+def test_revision_conflict_blocks_silent_overwrite(tmp_path):
+    """연 뒤에 다른 사람이 먼저 저장했으면, 옛 저장 번호로 보낸 저장·동작은 거절된다 (말없이 덮어쓰지 않음)."""
+    ds = _dataset(tmp_path)
+    iid = ds.add_image(np.zeros((100, 120), np.uint8), {}, group="g", name="a")
+    rev0 = ds.load(iid).revision
+    a = ds.save_labels(iid, [BOX], "kim", "worker", revision=rev0)          # 첫 번째 사람
+    assert a.revision == rev0 + 1 and a.saved_by == "kim"
+    with pytest.raises(ConflictError, match="kim"):
+        ds.save_labels(iid, [POLY], "lee", "worker", revision=rev0)          # 같은 번호로 연 두 번째 사람
+    assert [lb["category"] for lb in ds.load(iid).labels] == ["물체"]       # 첫 번째 저장이 남아 있음
+    with pytest.raises(ConflictError):
+        ds.transition(iid, "submit", "kim", "worker", revision=rev0)
+    b = ds.transition(iid, "submit", "kim", "worker", revision=a.revision)   # 최신 번호면 됨
+    assert b.task.status == "submitted"
+    ds.transition(iid, "reject", "park", "reviewer", "다시")                 # revision=None 이면 확인하지 않는다 (명령줄 호환)
+
+
+def test_people_rules_when_enforced(tmp_path):
+    """로그인을 켰을 때의 사람 구분: 작업자 지정, 자기 작업 승인 금지, 1차·2차 승인자 분리, 관리자 재배정."""
+    ds = Dataset(tmp_path / "ds", load_schema("default"), enforce_people=True)
+    iid = ds.add_image(np.zeros((100, 120), np.uint8), {}, group="g", name="a")
+    ds.save_labels(iid, [BOX], "kim", "worker")
+    assert ds.load(iid).task.assignee == "kim"
+    with pytest.raises(WorkflowError, match="kim"):
+        ds.save_labels(iid, [POLY], "lee", "worker")                         # 남이 맡은 사진
+    with pytest.raises(WorkflowError):
+        ds.transition(iid, "submit", "lee", "worker")
+    t = ds.load(iid).task
+    assert t.can_edit("worker", "kim", True) and not t.can_edit("worker", "lee", True)
+    ds.transition(iid, "submit", "kim", "worker")
+    ds.transition(iid, "approve1", "park", "reviewer")
+    t = ds.load(iid).task
+    assert t.allowed_actions("reviewer", "park", True) == ["reject"]         # 1차 승인자는 2차 불가
+    with pytest.raises(WorkflowError, match="1차"):
+        ds.transition(iid, "approve2", "park", "reviewer")
+    ds.transition(iid, "approve2", "choi", "reviewer")
+    assert ds.load(iid).task.status == "done"
+    # 관리자가 직접 작업한 사진은 관리자도 스스로 승인할 수 없다
+    j = ds.add_image(np.zeros((100, 120), np.uint8), {}, group="g", name="b")
+    ds.save_labels(j, [BOX], "boss", "admin")
+    ds.transition(j, "submit", "boss", "admin")
+    with pytest.raises(WorkflowError, match="자기"):
+        ds.transition(j, "approve1", "boss", "admin")
+    # 작업자 바꾸기는 관리자만, 바꾸면 새 작업자가 고칠 수 있다
+    k = ds.add_image(np.zeros((100, 120), np.uint8), {}, group="g", name="c")
+    ds.save_labels(k, [BOX], "kim", "worker")
+    with pytest.raises(WorkflowError):
+        ds.assign(k, "lee", "kim", "worker")
+    ds.assign(k, "lee", "boss", "admin")
+    ds.save_labels(k, [POLY], "lee", "worker")
+    h = ds.load(k).task.history
+    assert h[-1]["action"] == "assign" and "kim → lee" in h[-1]["comment"]
+    # 규칙을 끈 데이터셋(로그인 꺼짐)에서는 한 사람이 모든 단계를 할 수 있다
+    solo = _dataset(tmp_path / "solo")
+    m = solo.add_image(np.zeros((100, 120), np.uint8), {}, group="g", name="a")
+    solo.save_labels(m, [BOX], "local", "admin")
+    for act in ("submit", "approve1", "approve2"):
+        solo.transition(m, act, "local", "admin")
+    assert solo.load(m).task.status == "done"
+
+
+def test_web_conflict_409_and_people_rules(tmp_path):
+    """웹: 옛 저장 번호로 저장하면 409, 로그인을 켜면 남이 맡은 사진 저장이 막히고 관리자가 작업자를 바꾼다."""
+    store = UserStore(tmp_path / "users.json")
+    for name, role in (("kim", "worker"), ("lee", "worker"), ("boss", "admin")):
+        store.add(name, "password1", role)
+    auth = Auth(store, tmp_path / ".secret", enabled=True)
+    mono = CalibService(fake=True, data_root=tmp_path, auto_connect=False)
+    app = create_app(mono, multiview_service=MultiViewService(fake=True), auth=auth)
+    ann = app.state.annotation
+    assert ann.enforce_people                                          # 로그인을 켜면 규칙이 켜짐
+    iid = ann.dataset.add_image(np.zeros((60, 80), np.uint8), {}, group="g", name="a")
+    path = "/api/annotate/items/" + iid
+
+    def login(client, name):
+        """다른 사용자로 다시 로그인한다."""
+        client.cookies.clear()
+        assert client.post("/api/auth/login", json={"name": name, "password": "password1"}).status_code == 200
+
+    with TestClient(app) as client:
+        login(client, "kim")
+        rev = client.get(path).json()["annotation"]["revision"]
+        r = client.put(path + "/labels", json={"labels": [BOX], "revision": rev})
+        assert r.status_code == 200 and r.json()["annotation"]["revision"] == rev + 1
+        r = client.put(path + "/labels", json={"labels": [], "revision": rev})      # 옛 번호
+        assert r.status_code == 409 and "kim" in r.json()["detail"]
+        login(client, "lee")
+        one = client.get(path).json()
+        assert not one["can_edit"] and "kim" in one["edit_block"] and not one["can_assign"]
+        assert client.put(path + "/labels", json={"labels": []}).status_code == 400
+        assert client.post(path + "/assign", json={"assignee": "lee"}).status_code == 400   # 관리자만
+        login(client, "boss")
+        assert client.post(path + "/assign", json={"assignee": "nobody"}).status_code == 400   # 없는 사람
+        r = client.post(path + "/assign", json={"assignee": "lee"})
+        assert r.status_code == 200 and r.json()["annotation"]["task"]["assignee"] == "lee"
+        login(client, "lee")
+        assert client.put(path + "/labels", json={"labels": []}).status_code == 200
