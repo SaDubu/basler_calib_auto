@@ -20,9 +20,47 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && !path.startsWith("/api/auth/")) showLogin();
   if (!r.ok) throw Object.assign(new Error(data.detail || r.statusText), { status: r.status });
   return data;
 }
+
+// ------------------------------------------------------------------ 로그인 (config/app.yaml auth.enabled 가 true 일 때만)
+// 로그인 창을 띄운다 (이미 떠 있으면 그대로).
+function showLogin() {
+  const box = $("#loginOverlay");
+  if (!box.hidden) return;
+  box.hidden = false;
+  $("#loginName").focus();
+}
+
+// 로그인 상태를 확인해서 사용자 표시·로그인 창을 정한다.
+async function checkLogin() {
+  try {
+    const r = await api("/api/auth/me");
+    window.currentUser = r.user;
+    $("#userChip").hidden = !r.enabled || !r.user;
+    if (r.user) $("#userName").textContent = `${r.user.name} (${{ worker: "작업자", reviewer: "검수자", admin: "관리자" }[r.user.role] || r.user.role})`;
+    if (r.enabled && !r.user) showLogin();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+$("#loginForm").onsubmit = async (ev) => {
+  ev.preventDefault();
+  try {
+    await api("/api/auth/login", { method: "POST", body: { name: $("#loginName").value, password: $("#loginPassword").value } });
+    location.reload();   // 영상·상태 연결을 로그인한 상태로 처음부터 다시 연다
+  } catch (e) {
+    $("#loginNote").textContent = e.message;
+    $("#loginPassword").value = "";
+  }
+};
+$("#logoutBtn").onclick = async () => {
+  await api("/api/auth/logout", { method: "POST" }).catch(() => null);
+  location.reload();
+};
 
 // 화면 아래에 잠깐 알림을 띄운다 (info=true 면 초록, 아니면 빨강).
 //   msg: 보여줄 문구, info: true 면 성공(초록) 알림
@@ -60,7 +98,7 @@ async function act(path, body, okMsg) {
 document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === b));
   const stereoTab = b.dataset.tab.startsWith("stereo");
-  $("#camChip").hidden = stereoTab;
+  $("#camChip").hidden = stereoTab || b.dataset.tab === "multi" || b.dataset.tab === "annotate";
   $("#stereoChip").hidden = !stereoTab;
   document.querySelectorAll(".tab-page").forEach((p) =>
     p.classList.toggle("active", p.id === "tab-" + b.dataset.tab));
@@ -413,12 +451,14 @@ async function showResult(serial, version) {
     <table><tr><th>반복</th><th>RMS(px)</th><th>장수</th></tr>
       ${(rep.history || []).map((h) => `<tr><td>${h.iteration}</td><td>${fmt(h.rms, 4)}</td><td>${h.n}</td></tr>`).join("")}</table>
     <div id="undistBox"></div>
+    <div id="resultShots"></div>
     <h3>사용한 설정 (저장 당시)</h3>
     <pre>${esc(JSON.stringify({ profile: meta.profile, camera_settings: meta.camera_settings, board: meta.board }, null, 2))}</pre>
     <p class="note">파일: ${d.files.map(esc).join(", ")}</p>`;
   $("#btnActivate").onclick = async () => {
     if (await act(base + "/activate", null, "사용할 버전으로 지정했습니다")) { loadResults(); showResult(serial, version); }
   };
+  renderCapturedImages($("#resultShots"), base + "/images", base + "/images", false, base + "/recapture", "live");
   $("#btnUndist").onclick = () => {
     // 실시간 왜곡 보정 영상 (MJPEG). 다시 누르면 닫는다.
     if ($("#undistBox").innerHTML) { $("#undistBox").innerHTML = ""; return; }
@@ -426,6 +466,112 @@ async function showResult(serial, version) {
       <img class="undist" src="${base}/undistort.mjpg?t=${Date.now()}" alt="왜곡 보정 영상"
         onerror="this.replaceWith(Object.assign(document.createElement('p'),{className:'note',textContent:'카메라 영상이 없거나 해상도가 달라 미리보기를 만들 수 없습니다.'}))">`;
   };
+}
+
+// ------------------------------------------------------------------ 결과에 쓴 촬영 사진 (모노·스테레오 공용)
+const SHOT_STATUS = {
+  used: ["사용", "pass"], removed: ["이상치로 제외", "fail"], holdout: ["검증용", "active"],
+};
+
+// 결과를 계산할 때 쓴 촬영 사진을 썸네일 격자로 보여 준다. 누르면 크게 보고 ←/→ 로 넘긴다.
+// 체크한 사진만 다시 찍기: 체크 후 버튼을 누르면 그 위치만 다시 촬영하고, 나머지 사진은 그대로 써서 새 버전으로 저장한다.
+//   box: 넣을 요소, listUrl: 목록 API, imgBase: 사진 API 경로 (뒤에 /<이름> 을 붙임),
+//   stereo: true 면 왼쪽|오른쪽 쌍 (오차는 [왼쪽, 오른쪽]),
+//   recaptureUrl: 다시 찍기 POST 경로 (없으면 선택 기능 없음), liveTab: 다시 찍기 시작 후 옮겨 갈 탭
+async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recaptureUrl = null, liveTab = "live") {
+  box.innerHTML = `<h3>촬영 사진</h3><p class="note">불러오는 중…</p>`;
+  let d;
+  try { d = await api(listUrl); }
+  catch (e) { box.innerHTML = `<h3>촬영 사진</h3><p class="note">${esc(e.message)}</p>`; return; }
+  const items = d.items || [];
+  const count = (st) => items.filter((it) => it.status === st).length;
+  const parts = [`사용 ${count("used")}`];
+  if (count("holdout")) parts.push(`검증용 ${count("holdout")}`);
+  if (count("removed")) parts.push(`제외 ${count("removed")}`);
+  const unit = stereo ? "쌍" : "장";
+  const errText = (it) => {
+    const e = it.error_px ?? it.removed_error_px;
+    if (Array.isArray(e)) return `L ${fmt(e[0])} · R ${fmt(e[1])} px`;
+    return typeof e === "number" ? `${fmt(e)} px` : "";
+  };
+  const src = (it, w) => `${imgBase}/${encodeURIComponent(it.name)}?w=${w}`;
+  const missing = !d.folder_found
+    ? `<p class="note">⚠ 촬영 폴더를 찾지 못했습니다${d.folder ? `: <code>${esc(d.folder)}</code>` : " (결과에 폴더 경로가 없습니다)"}. 폴더를 옮기거나 지웠으면 사진을 볼 수 없습니다.</p>` : "";
+  box.innerHTML = `<h3>촬영 사진 (${parts.join(" · ")}${unit})</h3>${missing}
+    <div class="shots${stereo ? " pair" : ""}">${items.map((it, i) => {
+      const [label, cls] = SHOT_STATUS[it.status] || [it.status, "warn"];
+      const img = it.available
+        ? `<img loading="lazy" src="${src(it, stereo ? 480 : 300)}" alt="${esc(it.name)}">`
+        : `<div class="noimg">파일 없음</div>`;
+      const pick = recaptureUrl && /_t\d+_/.test(it.name)
+        ? `<label class="pick" title="이 위치를 다시 찍기"><input type="checkbox" data-name="${esc(it.name)}"> 다시</label>` : "";
+      return `<figure class="shot ${esc(it.status)}" data-i="${i}" ${it.available ? 'tabindex="0"' : ""}>${img}
+        <figcaption>${pick}<span class="badge ${cls}">${label}</span> ${esc(errText(it))}<br><span class="note">${esc(it.name)}</span></figcaption></figure>`;
+    }).join("")}</div>
+    ${recaptureUrl && d.folder_found ? `<div class="actions recapture-bar">
+      <button class="pick-worst">오차 큰 순 2${unit} 고르기</button><button class="pick-none">선택 해제</button>
+      <button class="go-recapture primary" disabled>고른 ${unit} 다시 찍기</button>
+      <span class="note">체크한 위치만 다시 찍고, 나머지는 그대로 써서 새 버전으로 저장합니다 (이 결과는 바뀌지 않음).</span></div>` : ""}`;
+  if (recaptureUrl && d.folder_found) {
+    const boxes = [...box.querySelectorAll(".pick input")];
+    const go = box.querySelector(".go-recapture");
+    const picked = () => boxes.filter((b) => b.checked).map((b) => b.dataset.name);
+    const refresh = () => {
+      const n = picked().length;
+      go.disabled = !n;
+      go.textContent = n ? `고른 ${n}${unit} 다시 찍기` : `고른 ${unit} 다시 찍기`;
+    };
+    box.querySelectorAll(".pick").forEach((el) => { el.onclick = (e) => e.stopPropagation(); });
+    boxes.forEach((b) => { b.onchange = refresh; });
+    const worst = (it) => {
+      const e = it.error_px ?? it.removed_error_px;
+      return Array.isArray(e) ? Math.max(...e) : (typeof e === "number" ? e : -1);
+    };
+    box.querySelector(".pick-worst").onclick = () => {
+      const order = items.filter((it) => it.status === "used" && /_t\d+_/.test(it.name))
+        .sort((a, b) => worst(b) - worst(a)).slice(0, 2).map((it) => it.name);
+      boxes.forEach((b) => { b.checked = order.includes(b.dataset.name); });
+      refresh();
+    };
+    box.querySelector(".pick-none").onclick = () => { boxes.forEach((b) => { b.checked = false; }); refresh(); };
+    go.onclick = async () => {
+      const names = picked();
+      if (!names.length || !confirm(`${names.length}${unit}를 다시 찍습니다. 카메라 앞에서 안내에 따라 보드를 움직이세요.`)) return;
+      go.disabled = true;
+      const r = await act(recaptureUrl, { names }, `다시 찍기를 시작했습니다 (${names.length}${unit})`);
+      go.disabled = false;
+      if (r) document.querySelector(`.tab[data-tab="${liveTab}"]`).click();
+    };
+  }
+  const open = (i) => {
+    const shown = items.filter((it) => it.available);
+    if (!shown.length) return;
+    let k = Math.max(0, shown.indexOf(items[i]));
+    const ov = document.createElement("div");
+    ov.className = "shot-viewer";
+    const draw = () => {
+      const it = shown[k];
+      const [label, cls] = SHOT_STATUS[it.status] || [it.status, "warn"];
+      ov.innerHTML = `<div class="bar"><span class="badge ${cls}">${label}</span> ${esc(it.name)} ${esc(errText(it))}
+        <span class="note">(${k + 1}/${shown.length} · ←/→ 이동, Esc 닫기)</span><button class="close">닫기</button></div>
+        <img src="${src(it, stereo ? 2400 : 1800)}" alt="${esc(it.name)}">`;
+      ov.querySelector(".close").onclick = close;
+    };
+    const key = (e) => {
+      if (e.key === "Escape") close();
+      else if (e.key === "ArrowRight") { k = (k + 1) % shown.length; draw(); }
+      else if (e.key === "ArrowLeft") { k = (k - 1 + shown.length) % shown.length; draw(); }
+    };
+    function close() { document.removeEventListener("keydown", key); ov.remove(); }
+    ov.onclick = (e) => { if (e.target === ov) close(); };
+    document.addEventListener("keydown", key);
+    draw();
+    document.body.appendChild(ov);
+  };
+  box.querySelectorAll(".shot[tabindex]").forEach((el) => {
+    el.onclick = () => open(Number(el.dataset.i));
+    el.onkeydown = (e) => { if (e.key === "Enter") open(Number(el.dataset.i)); };
+  });
 }
 
 // ------------------------------------------------------------------ 설정 보기
@@ -472,6 +618,7 @@ $("#chkMirror").onchange = (e) => {
 applyMirror($("#chkMirror").checked);
 
 // ------------------------------------------------------------------ 시작
+checkLogin();
 startStream();
 loadDevices();
 connectWs();

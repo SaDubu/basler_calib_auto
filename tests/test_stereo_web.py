@@ -112,6 +112,12 @@ def test_stereo_capture_to_read_only_result(stereo_client, monkeypatch):
     assert client.get(base + "/download.zip").content[:2] == b"PK"
     assert client.get(base + "/files/left.yaml").status_code == 200
     assert client.get(base + "/rectify.mjpg?max_frames=2").content.count(b"\xff\xd8") == 2
+    shots = client.get(base + "/images").json()   # 결과에 쓴 사진 쌍
+    assert shots["folder_found"] and {it["status"] for it in shots["items"]} >= {"used"}
+    used = next(it for it in shots["items"] if it["status"] == "used")
+    assert used["available"] and len(used["error_px"]) == 2
+    assert client.get(base + "/images/" + used["name"] + "?w=300").content[:2] == b"\xff\xd8"
+    assert client.get(base + "/images/not_a_pair").status_code == 404
     name = state["session"]["captures"][0]
     assert client.get(f"/api/stereo/session/images/{name}").content[:2] == b"\xff\xd8"
     assert client.get("/api/stereo/session/images/..%2Fsession.json").status_code == 404
@@ -119,11 +125,26 @@ def test_stereo_capture_to_read_only_result(stereo_client, monkeypatch):
     for method in ("PUT", "PATCH", "DELETE"):
         assert client.request(method, base).status_code in (404, 405)
 
+    # 골라서 다시 찍기: 고른 1쌍만 다시 찍고 나머지 쌍은 그대로 써서 새 버전으로 저장한다
+    kept = [it["name"] for it in shots["items"] if it["status"] in ("used", "holdout")]
+    assert client.post(base + "/recapture", json={"names": ["x"]}).status_code == 400
+    r = client.post(base + "/recapture", json={"names": [used["name"]], "force": True})
+    assert r.status_code == 200, r.text
+    st = r.json()
+    assert st["state"] == "capturing" and st["recapture"]["redo"] == [used["name"]]
+    assert st["session"]["captured"] == len(kept) - 1
+    st = wait_for_status(client, lambda s: s["state"] == "done")
+    again = st["last_calibration"]["saved"]
+    assert again and again["version"] != saved["version"]
+    rep2 = client.get(f"/api/stereo/results/{again['rig']}/{again['version']}").json()["report"]
+    assert rep2["meta"]["recapture_of"]["version"] == saved["version"]
+    assert used["name"] not in set(rep2["pairs"]) | set(rep2["holdout"])
+
     path = stereo.result_path(saved["rig"], saved["version"]) / "report.json"
     path.chmod(stat.S_IWRITE | stat.S_IREAD)
     path.write_bytes(path.read_bytes() + b" ")
     assert not client.get(base).json()["integrity"]
-    assert not client.get("/api/stereo/results").json()[0]["integrity"]
+    assert not next(r for r in client.get("/api/stereo/results").json() if r["version"] == saved["version"])["integrity"]
     assert client.get(base + "/rectify.mjpg?max_frames=1").status_code == 400
 
 
@@ -172,7 +193,8 @@ def test_pairing_warning_names_the_missing_camera():
     assert "배선" not in pairing_warning(9.0, {"left": 0, "right": 5}, "software", stats)
     assert "두 카메라 모두" in pairing_warning(9.0, {"left": 0, "right": 0}, "software", stats)
     skew = pairing_warning(9.0, both, "software", {"pairs": 1, "rejected": 40, "max_dt_ms": 30.0})
-    assert "시각 차" in skew and "30" in skew
+    assert "시각 차" in skew and "30" in skew and "software_trigger" in skew
+    assert "배선" not in pairing_warning(9.0, both, "software_trigger", {"pairs": 0, "rejected": 5})
     assert "좌우 영상 쌍이 만들어지지 않고" in pairing_warning(9.0, both, "hardware", stats)
 
 
@@ -184,6 +206,12 @@ def test_status_shows_pairing_warning_when_right_frames_stop(stereo_client, monk
     assert state["rig"]["warning"] is None
     monkeypatch.setattr(stereo.rig, "latest_pair", lambda: None)
     monkeypatch.setattr(stereo.rig, "frame_counts", lambda: {"left": 9, "right": 0})
+    monkeypatch.setattr(stereo.rig.pairer, "last_rejected_dt_ms", 42.5)
+    monkeypatch.setattr(stereo.rig, "stream_stats", lambda: {
+        "incomplete": {"left": 0, "right": 2}, "trigger_error": None}, raising=False)
+    info = client.get("/api/stereo/session/status").json()["rig"]
+    assert info["last_rejected_dt_ms"] == 42.5 and info["frame_counts"]["left"] == 9
+    assert info["stream"]["incomplete"]["right"] == 2
     stereo._pair_clock -= 30
     warning = client.get("/api/stereo/session/status").json()["rig"]["warning"]
     assert warning and "오른쪽 카메라 영상이 들어오지 않아" in warning

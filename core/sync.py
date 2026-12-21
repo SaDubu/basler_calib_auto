@@ -2,6 +2,7 @@
 
 동기 방식 (config/rigs/<이름>.yaml 의 sync.mode):
 - software : 두 카메라가 각자 찍고, PC 수신 시각이 가까운 프레임끼리 짝 (배선 없음, 정지 물체용)
+- software_trigger : PC가 매 주기 왼쪽, 오른쪽에 한 장씩 촬영 명령을 보냄 (정지 물체용)
 - hardware : PC 가 주 카메라에 소프트웨어 트리거 → 주 카메라 출력선(노출 중 신호) → 보조 카메라 입력선 (배선 1개)
 - action   : PC 가 이더넷 액션 커맨드 한 번으로 두 카메라를 동시에 트리거 (배선 없음, 카메라 지원 필요)
 
@@ -34,6 +35,7 @@ class FramePairer:
         self.max_dt_ms = float(max_dt_ms)  # 짝 기준 (ms)
         self._used = {"left": 0, "right": 0}  # 이미 짝에 쓴(또는 버린) 프레임 번호
         self.n_pairs = 0  # 만든 짝 수
+        self.last_rejected_dt_ms: float | None = None
         self.n_rejected = 0  # 시각 차가 커서 버린 프레임 수
 
     def offer(self, left_meta: tuple, right_meta: tuple):
@@ -60,6 +62,7 @@ class FramePairer:
         dt_ms = abs(lt - rt) / 1e6
         if dt_ms > self.max_dt_ms:
             # 오래된 쪽을 버리고 다음 프레임을 기다린다
+            self.last_rejected_dt_ms = dt_ms
             self.n_rejected += 1
             if lt < rt:
                 self._used["left"] = lid
@@ -83,7 +86,7 @@ class FramePairer:
 
 
 class TriggerLoop:
-    """일정 주기로 트리거 함수를 부르는 스레드 (hardware/action 모드)."""
+    """일정 주기로 트리거 함수를 부르는 스레드 (자유 실행 모드 제외)."""
     def __init__(self, fn: Callable[[], None], hz: float):
         """트리거 함수와 주기를 받는다.
 
@@ -106,7 +109,7 @@ class TriggerLoop:
 
         def run():
             """송신 스레드 본체: 주기마다 fn() 을 부른다. 오류는 기록만 하고 계속한다."""
-            nxt = time.monotonic()
+            nxt = time.perf_counter()
             while not self._stop.is_set():
                 try:
                     self.fn()
@@ -116,8 +119,12 @@ class TriggerLoop:
                     if self.last_error is None:
                         log.error("트리거 오류: %s", e)
                     self.last_error = str(e)
+                # 전송이 늦어진 경우 밀린 명령을 몰아서 보내지 않는다.
                 nxt += self.period
-                self._stop.wait(max(0.0, nxt - time.monotonic()))
+                now = time.perf_counter()
+                if nxt <= now:
+                    nxt = now + self.period
+                self._stop.wait(nxt - now)
 
         self._thread = threading.Thread(target=run, name="stereo-trigger", daemon=True)
         self._thread.start()
@@ -146,6 +153,14 @@ def configure_sync(left, right, sync) -> None:
     if sync.mode == "software":
         for cam in cams.values():
             cam.set_free_run()
+    elif sync.mode == "software_trigger":
+        for role, cam in cams.items():
+            cam.set_trigger("Software")
+            # 일부 카메라는 쓰기 불가 노드를 건너뛰므로 자유 실행 상태로 남지 않았는지 읽어 본다.
+            for name, expected in (("TriggerSelector", "FrameStart"), ("TriggerMode", "On"),
+                                   ("TriggerSource", "Software")):
+                if cam.get(name) != expected:
+                    raise CameraError(f"{role} 카메라에 {name}={expected} 설정이 적용되지 않았습니다.")
     elif sync.mode == "hardware":
         hw = sync.hardware
         master_role = hw.get("master", "left")
@@ -196,6 +211,12 @@ def make_trigger_fn(left, right, sync) -> Callable[[], None] | None:
     반환:
         인자 없는 함수 또는 None.
     """
+    if sync.mode == "software_trigger":
+        def trigger_pair() -> None:
+            """같은 주기에 두 명령을 연달아 보낸다. 실제 동시 노출은 보장하지 않는다."""
+            left.software_trigger()
+            right.software_trigger()
+        return trigger_pair
     if sync.mode == "hardware":
         master = left if sync.hardware.get("master", "left") == "left" else right
         return master.software_trigger

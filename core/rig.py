@@ -21,12 +21,13 @@ import cv2
 import numpy as np
 
 from .errors import CameraError, ProfileError
+from .group import CameraGroup
 from .profile import CONFIG_DIR, CameraProfile, _read_yaml, _section, load_app_config, load_profile
 
 log = logging.getLogger(__name__)
 
 ROLES = ("left", "right")      # 지금 지원하는 역할 (나중에 'texture' 추가 예정)
-SYNC_MODES = ("software", "action", "hardware")
+SYNC_MODES = ("software", "software_trigger", "action", "hardware")
 
 
 @dataclass
@@ -35,7 +36,7 @@ class FramePair:
     pair_id: int                 # 짝 번호 (새 짝마다 +1)
     left: np.ndarray             # 왼쪽 프레임
     right: np.ndarray            # 오른쪽 프레임
-    t_left_ns: int = 0           # 왼쪽 프레임 수신 시각 (time.monotonic_ns)
+    t_left_ns: int = 0           # 왼쪽 프레임 수신 시각 (PC 단조 시계, ns)
     t_right_ns: int = 0          # 오른쪽 프레임 수신 시각
     trigger_id: int | None = None  # 트리거 번호 (software 모드면 None)
     left_frame_id: int | None = None   # 왼쪽 카메라가 받은 프레임 번호 (원본 쌍 기록용)
@@ -65,8 +66,8 @@ class RigCamera:
 @dataclass
 class SyncSection:
     """리그 [sync]: 동기 방식과 짝짓기 기준."""
-    mode: str = "software"       # software / action / hardware
-    trigger_hz: float = 5.0      # action/hardware 모드에서 PC 가 트리거를 보내는 주기 (Hz)
+    mode: str = "software"       # software / software_trigger / action / hardware
+    trigger_hz: float = 5.0      # software 이외의 모드에서 PC가 보내는 트리거 빈도 (Hz)
     max_pair_dt_ms: float = 30.0  # 짝으로 인정하는 최대 수신 시각 차 (ms)
     hardware: dict = field(default_factory=lambda: {
         "master": "left", "master_output_line": "Line2", "slave_input_line": "Line1"})
@@ -225,6 +226,8 @@ def load_rig(name: str | None = None, config_dir: Path = CONFIG_DIR) -> RigProfi
         errs.append(f"sync.mode 는 {SYNC_MODES} 중 하나여야 합니다.")
     if not (0 < sync.trigger_hz <= 100):
         errs.append("sync.trigger_hz 범위(0~100 Hz)를 벗어났습니다.")
+    elif sync.mode == "software_trigger" and sync.max_pair_dt_ms >= 500 / sync.trigger_hz:
+        errs.append("software_trigger의 max_pair_dt_ms는 트리거 주기의 절반보다 작아야 합니다.")
     if sync.max_pair_dt_ms <= 0:
         errs.append("sync.max_pair_dt_ms 는 0 보다 커야 합니다.")
     if rig.nominal_baseline_mm <= 0:
@@ -237,8 +240,8 @@ def load_rig(name: str | None = None, config_dir: Path = CONFIG_DIR) -> RigProfi
     return RigProfile(name=name, rig=rig, sync=sync, cameras=cams)
 
 
-class StereoRig:
-    """실제 카메라 2대 묶음. 연결할 때 시리얼을 확인하고(좌우 바뀜 방지), 동기 방식을 설정하고,
+class StereoRig(CameraGroup):
+    """실제 카메라 2대 묶음 (CameraGroup 상속). 연결할 때 시리얼을 확인하고(좌우 바뀜 방지), 동기 방식을 설정하고,
     두 스트림에서 짝 맞춘 프레임을 만든다.
     """
     def __init__(self, rig: RigProfile, config_dir: Path = CONFIG_DIR):
@@ -250,21 +253,22 @@ class StereoRig:
         """
         from .camera import Camera
         from .sync import FramePairer
+        super().__init__()
         self.rig = rig  # 리그 설정
         self.profiles = {r: rig.camera_profile(r, config_dir) for r in ROLES}  # 역할별 카메라 프로파일
-        self.cams = {r: Camera(self.profiles[r]) for r in ROLES}  # 역할별 Camera
+        self.cams.update({r: Camera(self.profiles[r]) for r in ROLES})  # 역할별 Camera
         self.pairer = FramePairer(rig.sync.max_pair_dt_ms)  # 프레임 짝짓기
-        self._trigger = None  # 트리거 송신 스레드 (TriggerLoop), action/hardware 모드에서만
-        self.stream_error: str | None = None  # 한쪽 카메라가 끊겼을 때 이유
+        self._trigger = None  # 트리거 송신 스레드 (TriggerLoop), 자유 실행 모드에서는 사용하지 않음
 
     # ------------------------------------------------------------------ 연결
     def open(self) -> None:
         """두 카메라를 열고 시리얼을 확인한 뒤 동기 방식을 설정한다. 실패하면 둘 다 닫는다.
 
         예외:
-            CameraError: 카메라를 못 열었거나, 열린 카메라의 시리얼이 리그 설정과 다를 때.
+            CameraError: 시리얼(또는 IP)이 비어 있거나, 카메라를 못 열었거나, 열린 카메라의 시리얼이 리그 설정과 다를 때.
         """
         from .sync import configure_sync
+        self.check_device_ids()
         try:
             for role in ROLES:
                 cam = self.cams[role]
@@ -279,38 +283,31 @@ class StereoRig:
             self.close()
             raise
 
-    def close(self) -> None:
-        """트리거와 스트림을 멈추고 두 카메라를 닫는다."""
-        self.stop_stream()
-        for cam in self.cams.values():
-            try:
-                cam.close()
-            except Exception as e:  # 이미 빠진 카메라 등
-                log.warning("카메라 닫기 오류 (무시): %s", e)
+    def check_device_ids(self) -> None:
+        """두 카메라 모두 시리얼(또는 IP)이 있고 서로 다른지 확인한다.
 
-    def __enter__(self):
-        """with 문 시작: 연다.
+        시리얼이 비어 있으면 두 카메라가 모두 '처음 찾은 카메라'를 열려고 해서 좌우가 임의로 정해지거나
+        두 번째 카메라가 '사용 중' 오류로 실패한다. 그래서 열기 전에 막는다.
 
-        반환:
-            self.
+        예외:
+            CameraError: 시리얼과 IP 가 모두 없는 카메라가 있거나, 좌우가 같은 시리얼·IP 일 때.
         """
-        self.open()
-        return self
-
-    def __exit__(self, *exc):
-        """with 문 끝: 닫는다.
-
-        인자:
-            *exc: with 블록에서 난 예외 정보 (쓰지 않음).
-        """
-        self.close()
+        names = {"left": "왼쪽", "right": "오른쪽"}
+        cams = {r: self.profiles[r].camera for r in ROLES}
+        missing = [names[r] for r in ROLES if not (cams[r].serial or cams[r].ip)]
+        if missing:
+            raise CameraError(f"리그 '{self.rig.name}' 의 {' / '.join(missing)} 카메라 시리얼(또는 IP)이 비어 있습니다. "
+                              f"`python -m app.cli devices` 로 시리얼을 확인해 config/rigs/{self.rig.name}.yaml 에 적으세요.")
+        for field, label in (("serial", "시리얼"), ("ip", "IP")):
+            left, right = getattr(cams["left"], field), getattr(cams["right"], field)
+            if left and left == right:
+                raise CameraError(f"리그 '{self.rig.name}' 의 왼쪽과 오른쪽 카메라 {label} 가 같습니다.")
 
     # ------------------------------------------------------------------ 취득
     def start_stream(self) -> None:
-        """두 카메라 스트림을 시작하고, action/hardware 모드면 트리거 송신 스레드도 시작한다."""
+        """두 카메라 스트림을 시작하고, 자유 실행 모드가 아니면 트리거 송신 스레드도 시작한다."""
         from .sync import TriggerLoop, make_trigger_fn
-        for cam in self.cams.values():
-            cam.start_stream()
+        super().start_stream()
         fn = make_trigger_fn(self.cams["left"], self.cams["right"], self.rig.sync)
         if fn is not None:
             self._trigger = TriggerLoop(fn, self.rig.sync.trigger_hz)
@@ -321,11 +318,7 @@ class StereoRig:
         if self._trigger is not None:
             self._trigger.stop()
             self._trigger = None
-        for cam in self.cams.values():
-            try:
-                cam.stop_stream()
-            except Exception as e:
-                log.warning("스트림 정지 오류 (무시): %s", e)
+        super().stop_stream()
 
     def latest_pair(self) -> FramePair | None:
         """두 카메라의 최신 프레임으로 새 짝을 만든다. 새 짝이 없거나 시각 차가 기준을 넘으면 None.
@@ -333,19 +326,16 @@ class StereoRig:
         반환:
             FramePair 또는 None.
         """
-        for role, cam in self.cams.items():
-            if cam.stream_error:
-                self.stream_error = f"{role}: {cam.stream_error}"
+        for role, err in self.stream_errors().items():
+            self.stream_error = f"{role}: {err}"
         return self.pairer.offer(self.cams["left"].latest_frame_meta(),
                                  self.cams["right"].latest_frame_meta())
 
-    def frame_counts(self) -> dict[str, int]:
-        """카메라별로 지금까지 받은 프레임 번호 (0 이면 그 카메라 영상이 아직 한 장도 안 들어온 것).
-
-        반환:
-            {'left': 번호, 'right': 번호}.
-        """
-        return {role: int(cam.latest_frame_meta()[0]) for role, cam in self.cams.items()}
+    def stream_stats(self) -> dict:
+        """양쪽 취득 실패 수와 송신 중인 트리거의 오류를 화면에 전달한다."""
+        loop = self._trigger
+        return {"incomplete": self.incomplete_counts(),
+                "trigger_error": loop.last_error if loop else None}
 
     def info(self) -> dict[str, Any]:
         """리그와 두 카메라 정보.

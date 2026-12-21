@@ -14,6 +14,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .base import CameraBase
 from .errors import CameraNotOpenError, GrabError
 from .profile import BoardSpec, CameraProfile
 
@@ -169,8 +170,8 @@ def random_pose(
     raise RuntimeError("화면 안에 들어오는 포즈를 찾지 못했습니다.")
 
 
-class FakeCamera:
-    """Camera 와 같은 인터페이스의 가짜 카메라."""
+class FakeCamera(CameraBase):
+    """Camera 와 같은 인터페이스(CameraBase)의 가짜 카메라."""
 
     def __init__(
         self,
@@ -182,6 +183,7 @@ class FakeCamera:
         true_dist: np.ndarray | None = None,
         pose_provider=None,
         device: dict | None = None,
+        reuse_same_pose: bool = False,
     ):
         """가짜 카메라 설정: 이미지 폴더 또는 보드(합성), 실제 K/왜곡, 자세 공급 함수(pose_provider), 표시용 장치 정보.
 
@@ -194,12 +196,14 @@ class FakeCamera:
             true_dist: 합성에 쓸 '진짜' 왜곡 계수. None 이면 왜곡 없음.
             pose_provider: 인자 없이 불러서 (rvec, tvec) 또는 None 을 돌려주는 함수. None 을 돌려주면 보드 없는 화면.
             device: 화면에 보여줄 장치 정보 (임시 카메라 목록 항목: model, serial, ip).
+            reuse_same_pose: True 면 pose_provider 가 지난번과 같은 자세를 주면 다시 그리지 않고 지난 영상을 쓴다
+                (멀티 뷰에서 가상 카메라 여러 대를 띄울 때 CPU 절약용).
 
         사용 예:
             cam = FakeCamera(load_profile(), board=load_board())
             with cam: img = cam.grab()
         """
-        self.profile = profile  # 카메라 프로파일 (해상도, 프레임 속도)
+        super().__init__(profile)  # 프로파일, 최신 프레임 보관함, 스트림 표시, stream_error
         self.image_dir = Path(image_dir) if image_dir else None  # 이미지 폴더 모드일 때 폴더
         self.board = board  # 합성 모드에서 그릴 보드
         self.rng = np.random.default_rng(seed)  # 잡음·무작위 자세용 난수 생성기
@@ -213,14 +217,9 @@ class FakeCamera:
         self._files: list[Path] = []  # 이미지 폴더 모드의 파일 목록
         self._idx = 0  # 다음에 돌려줄 파일 순번
         self._open = False  # 열려 있는지
-        self._stream_thread: threading.Thread | None = None  # 합성 스트림 스레드
-        self._stream_stop = threading.Event()  # 스트림 종료 신호
-        self._latest: np.ndarray | None = None  # 가장 최근 프레임
-        self._latest_id = 0  # 프레임 번호
-        self._latest_recv_ns = 0  # 최신 프레임을 만든 시각 (time.monotonic_ns)
-        self._lock = threading.Lock()  # _latest / _latest_id 보호
         self._grab_lock = threading.Lock()  # grab() 동시 호출 방지 (난수 생성기 공유)
-        self.stream_error: str | None = None  # 스트림이 멈춘 이유 (실제 Camera 와 같은 형식). 정상이면 None
+        self.reuse_same_pose = reuse_same_pose  # 같은 자세면 지난 영상을 다시 쓸지
+        self._pose_cache: tuple[bytes, np.ndarray] | None = None  # (자세 바이트, 그린 영상)
 
     def open(self) -> None:
         """이미지 폴더 모드면 파일 목록을 읽고, 아니면 보드가 있는지 확인한다.
@@ -240,23 +239,6 @@ class FakeCamera:
         """스트림을 멈추고 닫는다."""
         self.stop_stream()
         self._open = False
-
-    def __enter__(self):
-        """with 문 시작: 연다.
-
-        반환:
-            self.
-        """
-        self.open()
-        return self
-
-    def __exit__(self, *exc):
-        """with 문 끝: 닫는다.
-
-        인자:
-            *exc: with 블록에서 난 예외 정보 (쓰지 않음).
-        """
-        self.close()
 
     @property
     def is_open(self) -> bool:
@@ -291,6 +273,14 @@ class FakeCamera:
             db: 게인 (dB).
         """
         self.profile.acquisition.gain_db = db
+
+    def set_frame_rate(self, fps: float) -> None:
+        """합성 스트림의 프레임 속도를 바꾼다 (다음 스트림 시작부터 적용).
+
+        인자:
+            fps: 프레임 속도 (fps).
+        """
+        self.profile.acquisition.frame_rate = float(fps)
 
     def set_roi(self, x: int, y: int, w: int, h: int) -> None:  # noqa: ARG002
         """아무것도 하지 않는다 (인터페이스 맞춤용).
@@ -362,8 +352,16 @@ class FakeCamera:
             return blank_frame(self.profile.image_size, self.profile.is_color)
         rvec, tvec = pose if pose is not None else random_pose(
             self.board, self.true_K, self.profile.image_size, self.rng)
-        return render_board_view(self.board, self.true_K, rvec, tvec, self.profile.image_size,
-                                 dist=self.true_dist, rng=self.rng, color=self.profile.is_color)
+        key = None
+        if self.reuse_same_pose and pose is not None:
+            key = np.concatenate([np.ravel(rvec), np.ravel(tvec)]).astype(np.float64).tobytes()
+            if self._pose_cache is not None and self._pose_cache[0] == key:
+                return self._pose_cache[1]
+        img = render_board_view(self.board, self.true_K, rvec, tvec, self.profile.image_size,
+                                dist=self.true_dist, rng=self.rng, color=self.profile.is_color)
+        if key is not None:
+            self._pose_cache = (key, img)
+        return img
 
     def start_stream(self) -> None:
         """frame_rate 간격으로 grab() 을 반복하는 스트림 스레드를 시작한다."""
@@ -371,7 +369,6 @@ class FakeCamera:
             return
         self._stream_stop.clear()
         self.stream_error = None
-        period = 1.0 / max(self.profile.acquisition.frame_rate, 0.1)
 
         def run():
             """스트림 스레드 본체: 만든 프레임을 최신 프레임으로 보관한다. 만들기에 실패하면 stream_error 를 남기고 끝낸다."""
@@ -381,37 +378,13 @@ class FakeCamera:
                 except Exception as e:
                     self.stream_error = f"가상 카메라 영상 생성 실패: {e}"
                     return
-                with self._lock:
-                    self._latest = img
-                    self._latest_id += 1
-                    self._latest_recv_ns = time.monotonic_ns()
-                time.sleep(period)
+                self._frames.put(img, time.monotonic_ns())
+                # 매번 다시 읽어서 스트림 중 set_frame_rate 도 바로 반영된다
+                self._stream_stop.wait(1.0 / max(self.profile.acquisition.frame_rate, 0.1))
 
         self._stream_thread = threading.Thread(target=run, daemon=True)
         self._stream_thread.start()
 
     def stop_stream(self) -> None:
         """스트림 스레드를 멈춘다."""
-        if self._stream_thread is None:
-            return
-        self._stream_stop.set()
-        self._stream_thread.join(timeout=3)
-        self._stream_thread = None
-
-    def latest_frame(self) -> tuple[int, np.ndarray | None]:
-        """(프레임 번호, 최신 이미지). 실제 Camera 와 같은 형식.
-
-        반환:
-            (프레임 번호, 이미지). 아직 없으면 (0, None).
-        """
-        with self._lock:
-            return self._latest_id, self._latest
-
-    def latest_frame_meta(self) -> tuple[int, np.ndarray | None, int, int]:
-        """최신 프레임과 시각 정보 (실제 Camera 와 같은 형식, 카메라 타임스탬프는 0).
-
-        반환:
-            (프레임 번호, 이미지, 만든 시각 ns, 0). 아직 없으면 (0, None, 0, 0).
-        """
-        with self._lock:
-            return self._latest_id, self._latest, self._latest_recv_ns, 0
+        self._join_stream_thread()

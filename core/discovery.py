@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ SOURCE_PLACEHOLDER = "placeholder"
 
 # --fake 로 실행했는데 app.yaml 에 임시 카메라가 없을 때 보여줄 기본 연습용 카메라
 PRACTICE_CAMERA = {"name": "연습용 가상 카메라", "serial": "FAKE-0001"}
+MAX_PRACTICE_CAMERAS = 8  # 멀티 뷰 연습용으로 만들 수 있는 가상 카메라 최대 수 (FAKE-0001 ~ FAKE-0008)
 
 
 def _device_id(source: str, serial: str) -> str:
@@ -40,6 +42,60 @@ def _device_id(source: str, serial: str) -> str:
         '<source>:<serial>' 문자열.
     """
     return f"{source}:{serial}"
+
+
+@dataclass
+class DeviceInfo:
+    """카메라 목록 항목 하나 (실제 pylon 카메라 또는 임시·연습용 가상 카메라).
+
+    웹(JSON)과 기존 코드가 dict 로 주고받으므로 to_dict() / from_dict() 로 바꾼다.
+    항목 이름과 ID 규칙은 이 클래스 한 곳에서만 정한다.
+    """
+    source: str  # 'pylon' (실제) 또는 'placeholder' (임시·연습용 가상)
+    serial: str  # 시리얼
+    model: str | None = None  # 모델명
+    ip: str | None = None  # IP (GigE)
+    name: str | None = None  # 화면 표시 이름
+    profile: str | None = None  # 쓸 프로파일 이름 (None 이면 모델로 자동)
+
+    @property
+    def id(self) -> str:
+        """장치 ID ('<source>:<serial>').
+
+        반환:
+            ID 문자열.
+        """
+        return _device_id(self.source, self.serial)
+
+    @property
+    def placeholder(self) -> bool:
+        """가상 카메라(FakeCamera 로 열림)인지.
+
+        반환:
+            가상이면 True.
+        """
+        return self.source == SOURCE_PLACEHOLDER
+
+    def to_dict(self) -> dict[str, Any]:
+        """웹·기존 코드용 dict.
+
+        반환:
+            {id, source, model, serial, ip, name, profile, placeholder}.
+        """
+        return {"id": self.id, **asdict(self), "name": self.name or self.serial, "placeholder": self.placeholder}
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "DeviceInfo":
+        """dict 에서 만든다 (id·placeholder·connected 같은 계산된 항목은 무시).
+
+        인자:
+            d: 장치 dict.
+
+        반환:
+            DeviceInfo.
+        """
+        return cls(source=d.get("source") or SOURCE_PLACEHOLDER, serial=str(d.get("serial")),
+                   model=d.get("model"), ip=d.get("ip"), name=d.get("name"), profile=d.get("profile"))
 
 
 def placeholder_devices(config_dir: Path = CONFIG_DIR) -> list[dict[str, Any]]:
@@ -59,27 +115,36 @@ def placeholder_devices(config_dir: Path = CONFIG_DIR) -> list[dict[str, Any]]:
     for i, it in enumerate(items):
         if not isinstance(it, dict) or not it.get("serial"):
             raise ProfileError(f"app.yaml placeholder_cameras[{i}]: serial 이 필요합니다.")
-        serial = str(it["serial"])
-        out.append({
-            "id": _device_id(SOURCE_PLACEHOLDER, serial), "source": SOURCE_PLACEHOLDER,
-            "model": it.get("model"), "serial": serial, "ip": it.get("ip"),
-            "name": it.get("name") or serial, "profile": it.get("profile"),
-            "placeholder": True,
-        })
+        out.append(DeviceInfo(SOURCE_PLACEHOLDER, str(it["serial"]), model=it.get("model"), ip=it.get("ip"),
+                              name=it.get("name"), profile=it.get("profile")).to_dict())
     return out
 
 
-def practice_device() -> dict[str, Any]:
-    """--fake 모드의 기본 연습용 카메라 항목 (FAKE-0001).
+def practice_device(index: int = 1) -> dict[str, Any]:
+    """--fake 모드의 연습용 카메라 항목 (1번 = FAKE-0001, 2번 = FAKE-0002 ...).
+
+    인자:
+        index: 번호 (1 ~ MAX_PRACTICE_CAMERAS).
 
     반환:
         장치 dict (placeholder=True).
     """
-    return {
-        "id": _device_id(SOURCE_PLACEHOLDER, PRACTICE_CAMERA["serial"]),
-        "source": SOURCE_PLACEHOLDER, "model": None, "serial": PRACTICE_CAMERA["serial"],
-        "ip": None, "name": PRACTICE_CAMERA["name"], "profile": None, "placeholder": True,
-    }
+    serial = PRACTICE_CAMERA["serial"] if index == 1 else f"FAKE-{index:04d}"
+    name = PRACTICE_CAMERA["name"] if index == 1 else f"{PRACTICE_CAMERA['name']} {index}"
+    return DeviceInfo(SOURCE_PLACEHOLDER, serial, name=name).to_dict()
+
+
+def practice_devices(count: int) -> list[dict[str, Any]]:
+    """연습용 카메라 여러 대 (멀티 뷰 연습용).
+
+    인자:
+        count: 만들 수 (1 ~ MAX_PRACTICE_CAMERAS 로 잘림).
+
+    반환:
+        장치 dict 목록 (FAKE-0001 부터).
+    """
+    count = max(1, min(int(count), MAX_PRACTICE_CAMERAS))
+    return [practice_device(i) for i in range(1, count + 1)]
 
 
 def _guess_profile(model: str | None, config_dir: Path) -> str | None:
@@ -105,13 +170,14 @@ def _guess_profile(model: str | None, config_dir: Path) -> str | None:
 
 
 def discover_cameras(include_placeholders: bool = True, include_pylon: bool = True,
-                     config_dir: Path = CONFIG_DIR) -> dict[str, Any]:
+                     config_dir: Path = CONFIG_DIR, practice_count: int = 1) -> dict[str, Any]:
     """카메라 목록. pylon 검색이 실패해도 임시 목록은 돌려준다.
 
     인자:
         include_placeholders: True 면 app.yaml 의 임시 항목(+ --fake 연습용 카메라)도 넣는다.
         include_pylon: True 면 pylon 으로 실제 카메라를 찾는다 (--fake 모드는 False).
         config_dir: 설정 폴더 경로 (기본: 프로젝트의 config/). 테스트에서는 복사본 폴더를 넘긴다.
+        practice_count: --fake 모드에서 임시 목록이 비었을 때 보여줄 연습용 카메라 수 (멀티 뷰는 8).
 
     반환:
         {"devices": [장치 dict ...], "pylon_error": 검색 실패 이유 또는 None}.
@@ -120,13 +186,9 @@ def discover_cameras(include_placeholders: bool = True, include_pylon: bool = Tr
     err = None
     try:
         for d in (list_devices() if include_pylon else []):
-            serial = str(d.get("serial"))
-            devices.append({
-                "id": _device_id(SOURCE_PYLON, serial), "source": SOURCE_PYLON,
-                "model": d.get("model"), "serial": serial, "ip": d.get("ip"),
-                "name": d.get("friendly_name") or d.get("model"),
-                "profile": _guess_profile(d.get("model"), config_dir), "placeholder": False,
-            })
+            devices.append(DeviceInfo(SOURCE_PYLON, str(d.get("serial")), model=d.get("model"), ip=d.get("ip"),
+                                      name=d.get("friendly_name") or d.get("model"),
+                                      profile=_guess_profile(d.get("model"), config_dir)).to_dict())
     except Exception as e:  # pypylon 미설치, 드라이버 문제 등
         err = str(e)
         log.warning("pylon 카메라 검색 실패: %s", e)
@@ -134,7 +196,7 @@ def discover_cameras(include_placeholders: bool = True, include_pylon: bool = Tr
         devices += placeholder_devices(config_dir)
         if not include_pylon and not devices:
             # 카메라 없이 연습하는 모드인데 임시 목록이 비어 있으면 기본 연습용 카메라 하나를 보여준다
-            devices.append(practice_device())
+            devices += practice_devices(practice_count)
     return {"devices": devices, "pylon_error": err}
 
 
@@ -153,8 +215,9 @@ def find_device(device_id: str, config_dir: Path = CONFIG_DIR,
     예외:
         CameraNotFoundError: 목록에 없을 때.
     """
-    if device_id == practice_device()["id"]:
-        return practice_device()
+    for d in practice_devices(MAX_PRACTICE_CAMERAS):
+        if device_id == d["id"]:
+            return d
     for d in discover_cameras(include_pylon=include_pylon, config_dir=config_dir)["devices"]:
         if d["id"] == device_id:
             return d

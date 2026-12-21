@@ -122,6 +122,34 @@ def test_calibration_is_recorded_copied_and_checked(tmp_path):
         save_raw_pair(tmp_path / "data", "s2", make_pair(), INFO, rig_name="rig", results_root=results)
 
 
+def _save_stereo_version(results, passed):
+    """시험용 스테레오 결과 버전 (report.json 의 passed 만 다르게)."""
+    import json
+
+    def write(d, ts):
+        (d / "stereo.yaml").write_text(f"T: [1, 2, {int(passed)}]\n", encoding="utf-8")
+        (d / "report.json").write_text(json.dumps({"passed": passed}), encoding="utf-8")
+    return save_version(results, "rig", write)
+
+
+def test_failed_calibration_is_not_picked_silently(tmp_path):
+    """자동 선택은 합격 결과만 고르고, 모두 불합격이면 막고, 직접 지정한 불합격 결과는 경고와 함께 기록한다."""
+    import time
+    results = tmp_path / "res"
+    bad = _save_stereo_version(results, False)
+    with pytest.raises(ValueError, match="불합격"):
+        calibration_reference(results, "rig")
+    time.sleep(1.1)  # 버전 폴더 이름이 초 단위 시각
+    good = _save_stereo_version(results, True)
+    time.sleep(1.1)
+    _save_stereo_version(results, False)  # 가장 새 것이 불합격이어도 합격 버전을 고른다
+    cal = calibration_reference(results, "rig")
+    assert cal["version"] == good.name and cal["passed"] is True and cal["warning"] is None
+    out = save_raw_pair(tmp_path / "data", "s", make_pair(), INFO, rig_name="rig", results_root=results,
+                        calibration_version=bad.name)
+    assert out["pair"]["calibration_passed"] is False and any("불합격" in w for w in out["warnings"])
+
+
 def test_file_lookup_blocks_path_tricks(tmp_path):
     """미리보기용 파일 경로는 폴더 밖과 이상한 이름을 거부한다."""
     save_raw_pair(tmp_path, "s", make_pair(), INFO, rig_name="r")

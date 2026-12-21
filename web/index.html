@@ -16,9 +16,21 @@
     <button data-tab="results" class="tab">모노 결과</button>
     <button data-tab="stereo" class="tab">스테레오</button>
     <button data-tab="stereo-results" class="tab">스테레오 결과</button>
+    <button data-tab="multi" class="tab">멀티 뷰</button>
+    <button data-tab="annotate" class="tab">라벨링</button>
     <button data-tab="settings" class="tab">설정 보기</button>
   </nav>
+  <div id="userChip" class="chip" hidden><span id="userName"></span> <button id="logoutBtn" class="small" type="button">로그아웃</button></div>
 </header>
+<div id="loginOverlay" class="login-overlay" hidden>
+  <form id="loginForm" class="card login-card">
+    <h2>로그인</h2>
+    <label class="login-field">이름 <input id="loginName" autocomplete="username" required></label>
+    <label class="login-field">비밀번호 <input id="loginPassword" type="password" autocomplete="current-password" required></label>
+    <button class="primary wide" type="submit">로그인</button>
+    <p class="note" id="loginNote">사용자는 관리자가 서버 PC 에서 만듭니다 (python -m app.cli user add).</p>
+  </form>
+</div>
 
 <main>
   <!-- 촬영 -->
@@ -218,8 +230,115 @@
   </div>
 </section>
 
+<!-- 멀티 뷰: 카메라 최대 8대를 1/2/4/6/8 칸 격자로 동시에 보기 -->
+<section class="tab-page" id="tab-multi">
+  <div class="live">
+    <div class="multi-main">
+      <div class="video multi-video"><img id="multiStream" alt="멀티 카메라 격자 영상"></div>
+      <p class="note">칸을 누르면 그 카메라 설정을 고르고, 두 번 누르면 그 칸만 크게 봅니다 (다시 두 번 누르면 격자로).</p>
+    </div>
+    <aside>
+      <section class="card">
+        <h2>카메라 고르기 <span class="note" id="multiCount"></span>
+          <button id="multiRefresh" class="small" title="목록 새로고침" type="button">↻</button></h2>
+        <ul id="multiDevices" class="multi-devices"></ul>
+        <div class="row">
+          <button id="multiConnect" class="primary">멀티 뷰 연결</button>
+          <button id="multiDisconnect">연결 끊기</button>
+        </div>
+        <p class="note" id="multiNote"></p>
+      </section>
+      <section class="card">
+        <h2>화면 배치</h2>
+        <div class="row">
+          <select id="multiLayout" aria-label="칸 수">
+            <option value="0">자동 (카메라 수에 맞춤)</option>
+            <option value="1">1칸</option><option value="2">2칸 (2x1)</option><option value="4">4칸 (2x2)</option>
+            <option value="6">6칸 (3x2)</option><option value="8">8칸 (4x2)</option>
+          </select>
+          <button id="multiGrid" disabled>격자로</button>
+        </div>
+        <p class="note" id="multiPerf"></p>
+      </section>
+      <section class="card" id="multiSlotCard" hidden>
+        <h2>칸 설정 <span id="multiSlotTitle"></span></h2>
+        <dl class="stereo-info" id="multiSlotInfo"></dl>
+        <label class="stereo-field multi-field">프로파일
+          <select id="multiProfile"></select></label>
+        <button id="multiReopen" class="wide">이 프로파일로 다시 열기</button>
+        <div class="row multi-inputs">
+          <label>노출 <input id="multiExposure" type="number" min="10" step="100" inputmode="decimal"> µs</label>
+          <label>게인 <input id="multiGain" type="number" min="0" max="48" step="0.5" inputmode="decimal"> dB</label>
+        </div>
+        <button id="multiApply" class="wide">노출·게인 적용 (이번 연결에만)</button>
+        <p class="note">프로파일 파일(config/cameras/*.yaml)은 바꾸지 않습니다. 계속 쓸 값은 프로파일 파일에서 고치세요.</p>
+        <div class="actions"><a id="multiSnapshot" class="stereo-download" target="_blank" rel="noopener">원본 해상도 사진 열기</a></div>
+      </section>
+      <section class="card">
+        <h2>데이터셋에 저장</h2>
+        <input id="multiCaptureNote" class="text-input" maxlength="300" placeholder="메모 (선택)">
+        <button id="multiCapture" class="wide primary" disabled>지금 화면 저장 (정상인 칸 모두)</button>
+        <p class="note" id="multiCaptureResult">각 칸의 원본 해상도 사진을 같은 묶음으로 저장합니다. 저장한 사진은 '라벨링' 탭에서 작업합니다.</p>
+      </section>
+      <section class="card">
+        <h2>칸별 상태</h2>
+        <table class="multi-table"><thead><tr><th>칸</th><th>카메라</th><th>fps</th><th>상태</th></tr></thead>
+          <tbody id="multiSlots"></tbody></table>
+      </section>
+    </aside>
+  </div>
+</section>
+
+<section class="tab-page" id="tab-annotate">
+  <div class="ann">
+    <aside class="ann-list card">
+      <h2>사진 <span class="note" id="annCount"></span>
+        <button id="annRefresh" class="small" title="목록 새로고침" type="button">↻</button></h2>
+      <select id="annFilter" aria-label="상태로 거르기"></select>
+      <div id="annProgress" class="ann-progress"></div>
+      <ul id="annItems" class="ann-items"></ul>
+      <div class="actions">
+        <a id="annExport" class="stereo-download" href="/api/annotate/export/coco.json?statuses=done">COCO 내보내기 (완료만)</a>
+      </div>
+      <p class="note" id="annDatasetDir"></p>
+    </aside>
+    <div class="ann-main">
+      <div class="ann-toolbar">
+        <button data-tool="select" class="tool active" title="고르기·옮기기 (V)">고르기 V</button>
+        <button data-tool="bbox" class="tool" title="사각형 (B): 끌어서 그리기">사각형 B</button>
+        <button data-tool="polygon" class="tool" title="다각형 (P): 점을 차례로 누르고 첫 점을 누르거나 Enter 로 닫기">다각형 P</button>
+        <button data-tool="keypoints" class="tool" title="키포인트 (K): 점 이름 순서대로 누르기, 안 보이는 점은 S 로 건너뛰기">키포인트 K</button>
+        <select id="annCategory" aria-label="카테고리"></select>
+        <span class="ann-hint note" id="annHint"></span>
+        <button id="annFit" class="small" type="button" title="화면에 맞추기 (F)">맞추기</button>
+      </div>
+      <div class="ann-canvas-wrap" id="annWrap"><canvas id="annCanvas"></canvas>
+        <p class="ann-empty note" id="annEmpty">왼쪽에서 사진을 고르세요. 사진은 '멀티 뷰' 탭의 '데이터셋에 저장' 으로 넣습니다.</p></div>
+      <p class="note">휠 = 확대·축소, 오른쪽(또는 가운데) 버튼 끌기 = 화면 이동, Delete = 고른 라벨 지우기, Esc = 그리던 것 취소, Ctrl+S = 저장.</p>
+    </div>
+    <aside class="ann-side">
+      <section class="card">
+        <h2>작업 상태 <span id="annStatus" class="badge"></span></h2>
+        <dl class="stereo-info" id="annInfo"></dl>
+        <textarea id="annComment" class="text-input" rows="2" maxlength="500" placeholder="메모 (반려할 때는 꼭 적기)"></textarea>
+        <div class="row ann-actions" id="annActions"></div>
+        <details><summary class="note">이력</summary><ul id="annHistory" class="ann-history"></ul></details>
+      </section>
+      <section class="card">
+        <h2>라벨 <span class="note" id="annLabelCount"></span></h2>
+        <ul id="annLabels" class="ann-labels"></ul>
+        <div id="annAttrs" class="ann-attrs"></div>
+        <button id="annSave" class="primary wide" disabled>저장 (Ctrl+S)</button>
+        <p class="note" id="annSaveNote"></p>
+      </section>
+    </aside>
+  </div>
+</section>
+
 </main>
 <script src="/static/app.js"></script>
 <script src="/static/stereo.js"></script>
+<script src="/static/multiview.js"></script>
+<script src="/static/annotate.js"></script>
 </body>
 </html>

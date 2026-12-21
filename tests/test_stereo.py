@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import yaml
 
+from core.errors import CameraError
 from core import ProfileError, load_board, load_calibration_config
 from core.fake_stereo import FakeStereoRig
 from core.profile import CONFIG_DIR
@@ -124,6 +125,8 @@ def test_frame_pairer():
     assert a is not None and a.dt_ms == pytest.approx(2.0)
     assert p.offer((1, img, 1_000_000, 0), (1, img, 3_000_000, 0)) is None   # 같은 프레임
     assert p.offer((2, img, 10_000_000, 0), (2, img, 30_000_000, 0)) is None  # 20 ms 차 → 왼쪽 버림
+    assert p.last_rejected_dt_ms == 20
+    assert p.offer((2, img, 10_000_000, 0), (2, img, 30_000_000, 0)) is None
     b = p.offer((3, img, 29_000_000, 0), (2, img, 30_000_000, 0))    # 새 왼쪽과 기다리던 오른쪽
     assert b is not None and p.stats() == {"pairs": 2, "rejected": 1, "max_dt_ms": 5.0}
 
@@ -163,6 +166,33 @@ def test_configure_sync_hardware_and_action(env):
     assert ("set_trigger", ("Action1",)) in left.calls and ("set_trigger", ("Action1",)) in right.calls
     sync.mode = "software"
     assert make_trigger_fn(left, right, sync) is None
+
+
+def test_software_trigger_pair(cfgdir):
+    """좌우 각 카메라가 한 번씩 촬영하고, 설정을 읽어 확인할 수 없으면 중단한다."""
+    sync = load_rig("test_rig", cfgdir).sync
+    sync.mode = "software_trigger"
+    left, right = _RecCam(), _RecCam()
+    nodes = {"TriggerSelector": "FrameStart", "TriggerMode": "On", "TriggerSource": "Software"}
+    left.get = right.get = nodes.get
+    configure_sync(left, right, sync)
+    fire = make_trigger_fn(left, right, sync)
+    fire()
+    fire()
+    for cam in (left, right):
+        assert cam.calls == [("set_trigger", ("Software",)), ("software_trigger", ()), ("software_trigger", ())]
+    nodes["TriggerMode"] = "Off"
+    with pytest.raises(CameraError, match="TriggerMode"):
+        configure_sync(left, right, sync)
+
+
+def test_trigger_window(cfgdir):
+    """인접한 촬영 주기의 허용 구간이 겹치지 않게 설정을 검사한다."""
+    data = {**TEST_RIG, "sync": {"mode": "software_trigger", "trigger_hz": 5, "max_pair_dt_ms": 100}}
+    path = cfgdir / "rigs" / "test_window.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ProfileError, match="트리거 주기"):
+        load_rig("test_window", cfgdir)
 
 
 def test_fake_stereo_stream(env, cfgdir):
@@ -337,3 +367,29 @@ def test_stereo_session_guided_capture(env, cfgdir, tmp_path):
     assert abs(rep.result.baseline_mm - np.linalg.norm(fake.true_T)) < 3.0
     assert (tmp_path / "sess" / "session.json").is_file()
     assert st.to_dict()["left"]["detected"] in (True, False)
+
+
+def test_real_rig_requires_serials_before_opening(cfgdir):
+    """시리얼(또는 IP)이 빈 리그는 카메라를 열기 전에 막는다 (둘 다 '첫 카메라'를 여는 일을 방지)."""
+    from core.rig import StereoRig
+    rig = load_rig("test_rig", cfgdir)
+    rig.cameras["right"].serial = None
+    stereo = StereoRig(rig, cfgdir)
+    stereo.profiles["right"].camera.serial = None
+    with pytest.raises(CameraError, match="비어 있습니다"):
+        stereo.open()
+    stereo.profiles["right"].camera.serial = "L-001"
+    with pytest.raises(CameraError, match="같습니다"):
+        stereo.open()
+
+
+def test_offline_calib_serials_come_from_args_or_rig(cfgdir):
+    """저장한 사진으로 계산할 때 시리얼은 명령줄 값을 먼저, 없으면 리그 파일 값을 쓴다."""
+    from app.stereo_cli import offline_serials
+    rig = load_rig("test_rig", cfgdir)
+    assert offline_serials(rig) == {"left": "L-001", "right": "R-001"}
+    assert offline_serials(rig, "A", None) == {"left": "A", "right": "R-001"}
+    rig.cameras["left"].serial = rig.cameras["right"].serial = None
+    assert offline_serials(rig) == {"left": "", "right": ""}
+    with pytest.raises(SystemExit):
+        offline_serials(rig, "X", "X")

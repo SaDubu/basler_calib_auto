@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import hashlib
+import json
 import os
 import re
 import stat
@@ -104,8 +105,28 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def calibration_passed(path: str | Path) -> bool | None:
+    """보정 결과 폴더의 합격 여부 (report.json 의 passed). 기록이 없으면 None.
+
+    인자:
+        path: 스테레오 결과 버전 폴더.
+
+    반환:
+        True(합격) / False(불합격) / None(알 수 없음).
+    """
+    rp = Path(path) / "report.json"
+    try:
+        value = json.loads(rp.read_text(encoding="utf-8")).get("passed")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None if value is None else bool(value)
+
+
 def calibration_reference(results_root: str | Path, rig_name: str, version: str | None = None) -> dict | None:
-    """원본 쌍에 기록할 보정 결과 정보를 찾는다. version 이 없으면 '사용할 버전'(active), 그것도 없으면 가장 새 버전.
+    """원본 쌍에 기록할 보정 결과 정보를 찾는다.
+
+    version 이 없으면 '사용할 버전'(active), 그것도 없으면 합격한 버전 중 가장 새 것을 고른다.
+    불합격 결과는 자동으로 고르지 않는다 (사용자가 버전을 직접 지정하거나 active 로 지정한 경우만 쓰고, 경고를 남긴다).
 
     인자:
         results_root: 스테레오 결과 최상위 폴더 (data/results_stereo).
@@ -113,10 +134,11 @@ def calibration_reference(results_root: str | Path, rig_name: str, version: str 
         version: 버전 폴더 이름 (생략 가능).
 
     반환:
-        {calibration_id, version, path, sha256} 또는 None (저장된 결과가 없음).
+        {calibration_id, version, path, sha256, passed, warning} 또는 None (쓸 수 있는 결과가 없음).
+        warning 은 불합격·판정 없음 결과를 쓸 때의 안내 문구 (문제 없으면 None).
 
     예외:
-        ValueError: 지정한 버전이 없거나 무결성 검사에 실패할 때.
+        ValueError: 지정한 버전이 없거나, 무결성 검사에 실패하거나, 저장된 결과가 모두 불합격일 때.
     """
     base = Path(results_root) / rig_name
     if version is None:
@@ -125,7 +147,11 @@ def calibration_reference(results_root: str | Path, rig_name: str, version: str 
         found = list_results(results_root, rig_name)
         if not found:
             return None
-        version = found[-1].name
+        usable = [p for p in found if calibration_passed(p) is not False]
+        if not usable:
+            raise ValueError(f"리그 {rig_name} 에 저장된 스테레오 보정이 모두 불합격입니다. "
+                             "다시 보정하거나, 그래도 쓰려면 --calibration-version 으로 버전을 직접 지정하세요.")
+        version = usable[-1].name
     path = base / version
     if not (path / MANIFEST_FILE).is_file():
         raise ValueError(f"보정 결과를 찾을 수 없습니다: {rig_name}/{version}")
@@ -134,8 +160,12 @@ def calibration_reference(results_root: str | Path, rig_name: str, version: str 
     except Exception as e:  # ResultIntegrityError 등
         raise ValueError(f"보정 결과가 변경되었거나 손상되었습니다 ({rig_name}/{version}): {e}") from e
     stereo = path / "stereo.yaml"
+    passed = calibration_passed(path)
+    warning = None
+    if passed is False:
+        warning = f"불합격한 스테레오 보정({rig_name}/{version})을 사용합니다. 3D 복원 정확도를 보장할 수 없습니다."
     return {"calibration_id": f"{rig_name}_{version}", "version": version, "path": path,
-            "sha256": _sha256_file(stereo) if stereo.is_file() else None}
+            "sha256": _sha256_file(stereo) if stereo.is_file() else None, "passed": passed, "warning": warning}
 
 
 def _copy_calibration(root: Path, cal: dict) -> str:
@@ -297,6 +327,8 @@ def save_raw_pair(root: str | Path, scene_id: str, pair, info: dict, *, rig_name
     cal = calibration_reference(results_root, rig_name, calibration_version) if results_root else None
     if cal is None:
         warnings.append("저장된 스테레오 보정 결과가 없어 calibration_id 를 비워 둡니다.")
+    elif cal["warning"]:
+        warnings.append(cal["warning"])
 
     root = Path(root)
     folder = root / KIND_DIRS[kind] / scene
@@ -322,6 +354,7 @@ def save_raw_pair(root: str | Path, scene_id: str, pair, info: dict, *, rig_name
             "sha256": {"left": _sha256_bytes(left_png), "right": _sha256_bytes(right_png)},
             "calibration_id": cal["calibration_id"] if cal else None,
             "calibration_sha256": cal["sha256"] if cal else None,
+            "calibration_passed": cal["passed"] if cal else None,
             "left_serial": serials["left"], "right_serial": serials["right"],
             "sync_mode": info.get("sync_mode"),
             "trigger_id": pair.trigger_id,

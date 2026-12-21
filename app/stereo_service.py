@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import logging
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -13,16 +14,18 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from calib.io import MANIFEST_FILE, ResultIntegrityError, list_results
+from calib.io import ResultIntegrityError
+from calib.repository import READ_ERRORS, MonoResultRepository, StereoResultRepository, jsonable
 from calib.raw_pairs import default_pairs_root, list_raw_pairs, pair_file_path, save_raw_pair
 from calib.simulate import SimulatedHand
-from calib.stereo_io import REPORT_FILE, STEREO_FILE, load_stereo_result, save_stereo_result
+from calib.stereo_io import REPORT_FILE, save_stereo_result
 from calib.stereo_session import StereoSession
 from core import CONFIG_DIR, PROJECT_ROOT, ProfileError, load_app_config, load_board, load_calibration_config
 from core.fake_stereo import FakeStereoRig
 from core.rig import ROLES, FramePair, RigProfile, StereoRig, list_rigs, load_rig
 
-from .service import (RECONNECT_INTERVAL_S, SESSION_CALIBRATING, SESSION_CAPTURING,
+from .camera_hub import RECONNECT_INTERVAL_S
+from .service import (SESSION_CALIBRATING, SESSION_CAPTURING,
                       SESSION_DONE, SESSION_IDLE, SESSION_STOPPED, ConfirmRequired, ServiceError)
 from .stereo_draw import alignment_preview, stereo_render
 from .stereo_inputs import mono_intrinsics
@@ -42,7 +45,7 @@ def pairing_warning(stalled_s: float, counts: dict | None, sync_mode: str | None
     인자:
         stalled_s: 마지막 쌍(또는 연결) 이후 지난 시간 (초).
         counts: 카메라별 받은 프레임 번호 {'left': n, 'right': n}. 모르면 None.
-        sync_mode: 'software' / 'hardware' / 'action' / 'fake'.
+        sync_mode: 'software' / 'software_trigger' / 'hardware' / 'action' / 'fake'.
         pairing: 짝짓기 통계 {pairs, rejected, max_dt_ms}.
 
     반환:
@@ -56,14 +59,19 @@ def pairing_warning(stalled_s: float, counts: dict | None, sync_mode: str | None
     names = {"left": "왼쪽", "right": "오른쪽"}
     counts = counts or {}
     missing = [names[r] for r in ("left", "right") if not counts.get(r)]
+    if missing and sync_mode == "software_trigger":
+        return ("·".join(missing) + " 카메라 영상이 없습니다. 소프트웨어 트리거 설정과 전원·네트워크를 확인하세요.")
     if len(missing) == 2:
         return "두 카메라 모두 영상이 들어오지 않습니다. 카메라 전원·케이블·IP 설정을 확인하세요."
     if missing:
         text = f"{missing[0]} 카메라 영상이 들어오지 않아 좌우 쌍을 만들 수 없습니다. "
         return text + (trigger if sync_mode in ("hardware", "action") else soft.strip())
     if pairing and pairing.get("rejected", 0) > pairing.get("pairs", 0):
-        return (f"두 카메라 영상은 들어오지만 시각 차가 허용({pairing.get('max_dt_ms')} ms)을 넘어 짝이 거의 만들어지지 않습니다. "
-                "동기 방식과 배선을 확인하고, software 동기라면 프레임 속도를 낮추거나 허용 시각 차를 늘려 보세요.")
+        hint = {
+            "software": "정지 촬영은 리그의 sync.mode를 software_trigger로 설정해 보세요.",
+            "software_trigger": "좌우 취득 실패 수와 GigE 전송 지연을 확인하세요.",
+        }.get(sync_mode, "동기 신호와 전송 지연을 확인하세요.")
+        return f"PC 수신 시각 차가 허용치({pairing.get('max_dt_ms')} ms)를 넘었습니다. {hint}"
     return "좌우 영상 쌍이 만들어지지 않고 있습니다." + (" " + trigger if sync_mode in ("hardware", "action") else soft)
 
 
@@ -81,6 +89,8 @@ class StereoService:
         self.calib_cfg = load_calibration_config(self.config_dir)
         self.data_root = Path(data_root) if data_root else PROJECT_ROOT / cfg.get("data_dir", "data")
         self.results_root = self.data_root / "results_stereo"
+        self.results_repo = StereoResultRepository(self.results_root)  # 스테레오 결과 저장소
+        self.mono_repo = MonoResultRepository(self.data_root / "results")  # 모노 결과 (내부 파라미터 선택용)
         # 원본 쌍 저장 폴더: 인자 > app.yaml 의 pairs_dir (프로젝트 기준 상대 경로 가능) > data/mavs_data
         self.pairs_root = Path(pairs_root) if pairs_root else default_pairs_root(cfg, self.data_root, PROJECT_ROOT)
         self._raw_lock = threading.Lock()  # 원본 쌍 저장을 한 번에 하나씩 (파일 쓰기는 장치 잠금 밖)
@@ -98,6 +108,7 @@ class StereoService:
         self._frame: dict | None = None
         self._info: dict = {}
         self._mono_sources: dict = {}
+        self.session_recapture: dict | None = None  # 골라서 다시 찍기 세션이면 원래 결과와 고른 쌍
         self._fake_hand: SimulatedHand | None = None
         self._error: str | None = None
         self._last_dt_ms: float | None = None
@@ -259,6 +270,7 @@ class StereoService:
             self.session_state = SESSION_IDLE
             self.last_calibration = self._progress = self._frame = None
             self._mono_sources = {}
+            self.session_recapture = None
             self._info = {}
         self.pub.set_banner("", "", 0)
 
@@ -353,7 +365,8 @@ class StereoService:
             self._start_calibration()
 
     def start_session(self, left_result: str | None = None, right_result: str | None = None,
-                      near_mm: float | None = None, far_mm: float | None = None, force: bool = False) -> dict:
+                      near_mm: float | None = None, far_mm: float | None = None, force: bool = False,
+                      seed: dict | None = None) -> dict:
         """선택한 모노 결과를 검증하고 좌우 보드 가이드 촬영을 시작한다.
 
         인자:
@@ -362,6 +375,7 @@ class StereoService:
             near_mm: 이번 촬영의 가까운 작업 거리 (mm). far_mm 와 함께 주어야 하며, 없으면 리그 설정 범위를 쓴다.
             far_mm: 이번 촬영의 먼 작업 거리 (mm).
             force: True 면 중지·완료된 이전 세션을 확인 없이 버린다 (409 확인 뒤 다시 보낼 때).
+            seed: 골라서 다시 찍기 정보 {dir, keep, redo, serial... } (start_recapture 가 넘긴다). 일반 촬영이면 None.
 
         예외:
             ConfirmRequired: 중지했거나 끝난 이전 세션이 있고 force 가 아닐 때.
@@ -382,7 +396,7 @@ class StereoService:
                     serial = self._info.get(role, {}).get("serial")
                     if not serial:
                         raise ServiceError(f"{role} 카메라 시리얼을 확인할 수 없습니다.")
-                    paths[f"{role}_path"] = self._version_path(self.data_root / "results", str(serial), version)
+                    paths[f"{role}_path"] = self.mono_repo.path(str(serial), version)
             try:
                 intrinsics, sources = mono_intrinsics(**paths)
             except (ResultIntegrityError, OSError, ValueError, KeyError, cv2.error) as e:
@@ -397,21 +411,80 @@ class StereoService:
             root.mkdir(parents=True, exist_ok=True)
             stamp = dt.datetime.now()
             out = Path(tempfile.mkdtemp(prefix=stamp.strftime("%Y%m%d_%H%M%S_"), dir=root))
+            recapture = None
             try:
                 session = StereoSession(self.rig_profile, profiles, self.board, self.calib_cfg, out, intrinsics,
                                         working_range_mm=working_range)
+                if seed:
+                    recapture = {**seed["source"], **session.seed_from(seed["dir"], seed["keep"], seed["redo"])}
             except (ValueError, ProfileError) as e:
-                out.rmdir()
-                raise ServiceError(str(e)) from e
+                shutil.rmtree(out, ignore_errors=True)
+                raise ServiceError(str(e) if not seed else f"다시 찍기를 준비할 수 없습니다: {e}") from e
             hand = SimulatedHand(session, speed=self.fake_speed) if self.fake else None
             self._refresh_progress(session)
             with self._lock:
                 self.session, self._fake_hand = session, hand
                 self._mono_sources = sources
+                self.session_recapture = recapture
                 self.session_state = SESSION_CAPTURING
                 self.last_calibration = self._frame = None
-            self.pub.set_banner("안내에 맞춰 체커보드를 움직이세요", "Follow the checkerboard guide", 3)
+            if recapture:
+                n = len(recapture["redo_targets"])
+                self.pub.set_banner(f"골라서 다시 찍기 시작: {n}곳", f"Recapture {n} targets", 3)
+            else:
+                self.pub.set_banner("안내에 맞춰 체커보드를 움직이세요", "Follow the checkerboard guide", 3)
         return self.status()
+
+    def start_recapture(self, rig: str, version: str, names: list[str], force: bool = False) -> dict:
+        """저장된 스테레오 결과에서 고른 쌍만 다시 찍는 촬영을 시작한다.
+
+        나머지 쌍(계산·검증에 쓴 쌍)은 새 촬영 폴더로 복사해 그대로 쓰고, 고른 위치를 다 찍으면 자동으로 다시 계산해서
+        새 버전으로 저장한다. 원래 결과와 같은 작업 거리 범위, 같은 모노 결과(있었다면)를 쓴다.
+
+        인자:
+            rig: 결과의 리그 이름.
+            version: 결과 버전.
+            names: 다시 찍을 쌍 이름들.
+            force: True 면 중지·완료된 이전 세션을 확인 없이 버린다.
+
+        반환:
+            status() 결과.
+
+        예외:
+            ServiceError: 리그가 다르거나, 촬영 폴더가 없거나, 고른 쌍이 없거나 목록에 없을 때.
+            FileNotFoundError: 결과 버전이 없을 때.
+        """
+        from .result_images import stereo_images
+        path = self.result_path(rig, version)
+        listing = stereo_images(path)
+        items = {it["name"]: it for it in listing["items"]}
+        redo = list(dict.fromkeys(names or []))
+        if not redo:
+            raise ServiceError("다시 찍을 쌍을 하나 이상 고르세요.")
+        unknown = [n for n in redo if n not in items]
+        if unknown:
+            raise ServiceError(f"이 결과의 쌍이 아닙니다: {', '.join(unknown)}")
+        if not listing["folder_found"]:
+            raise ServiceError(f"원래 촬영 폴더를 찾지 못했습니다: {listing['folder']}")
+        if self.rig is None or self.rig_profile is None or self.rig_profile.name != rig:
+            raise ServiceError(f"이 결과의 리그({rig})를 먼저 연결하세요.")
+        try:
+            report = json.loads((path / REPORT_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise ServiceError(f"결과 리포트를 읽을 수 없습니다: {e}") from e
+        meta = report.get("meta") or {}
+        serials = report.get("serials") or {}
+        for role in ROLES:
+            want, got = serials.get(role), str(self._info.get(role, {}).get("serial") or "")
+            if want and got and want != got:
+                raise ServiceError(f"{role} 카메라가 이 결과를 만든 카메라({want})와 다릅니다.")
+        mono = meta.get("mono_results") or {}
+        near_far = meta.get("working_range_mm") or [None, None]
+        keep = [n for n, it in items.items() if it["status"] in ("used", "holdout") and n not in redo]
+        seed = {"dir": listing["folder"], "keep": keep, "redo": redo,
+                "source": {"rig": rig, "version": version, "redo": redo}}
+        return self.start_session((mono.get("left") or {}).get("version"), (mono.get("right") or {}).get("version"),
+                                  near_far[0], near_far[1], force, seed=seed)
 
     @staticmethod
     def _distance_range(near_mm: float | None, far_mm: float | None) -> tuple[float, float] | None:
@@ -606,6 +679,8 @@ class StereoService:
                 "mono_results": self._mono_sources, "session_dir": str(session.out_dir),
                 "working_range_mm": list(session.working_range_mm),
                 "calibration_config": self.calib_cfg, "source": "web", "fake": self.fake}
+        if self.session_recapture:
+            meta["recapture_of"] = {k: self.session_recapture[k] for k in ("rig", "version", "redo")}
         with self._lock:
             self.session_state = SESSION_CALIBRATING
             self.last_calibration = None
@@ -651,16 +726,23 @@ class StereoService:
             banner = self.pub.current_banner()
             pairing = rig.pairer.stats() if rig else None
             warning = None
+            counts = stream = None
             if rig is not None:
+                stream = rig.stream_stats() if hasattr(rig, "stream_stats") else None
                 counts = rig.frame_counts() if hasattr(rig, "frame_counts") else None
                 warning = pairing_warning(time.monotonic() - self._pair_clock, counts,
                                           self._info.get("sync_mode"), pairing)
+                if stream and stream["trigger_error"]:
+                    warning = f"트리거 전송 오류가 발생했습니다. {stream['trigger_error']}"
             working = getattr(getattr(self.rig_profile, "rig", None), "working_range_mm", None)
             return {"rig": {"connected": rig is not None, "name": getattr(self.rig_profile, "name", None),
                             "info": self._info, "error": self._error, "fps": round(self.pub.fps, 1),
+                            "frame_counts": counts, "stream": stream,
+                            "last_rejected_dt_ms": getattr(rig.pairer, "last_rejected_dt_ms", None) if rig else None,
                             "pairing": pairing, "dt_ms": self._last_dt_ms, "warning": warning,
                             "working_range_mm": list(working) if working else None},
                     "state": self.session_state, "session": self._progress, "frame": self._frame,
+                    "recapture": self.session_recapture,
                     "intrinsics": {role: source["version"] for role, source in self._mono_sources.items()},
                     "last_calibration": self.last_calibration, "banner": banner[0] if banner else None}
 
@@ -675,60 +757,28 @@ class StereoService:
             raise FileNotFoundError(name)
         return paths
 
-    @staticmethod
-    def _version_path(root: Path, key: str, version: str) -> Path:
-        """결과 루트 바로 아래의 장치·버전 경로만 허용한다."""
-        for part in (key, version):
-            if part in ("", ".", "..") or any(c in part for c in r"/\:"):
-                raise FileNotFoundError(f"{key}/{version}")
-        path = root.resolve() / key / version
-        manifest = path / MANIFEST_FILE
-        if path.resolve() != path or not manifest.is_file() or manifest.is_symlink():
-            raise FileNotFoundError(f"{key}/{version}")
-        return path
-
     def result_path(self, rig: str, version: str) -> Path:
-        """지정한 스테레오 결과 버전의 폴더를 반환한다."""
-        return self._version_path(self.results_root, rig, version)
+        """지정한 스테레오 결과 버전의 폴더를 반환한다 (없거나 이름이 이상하면 FileNotFoundError)."""
+        return self.results_repo.path(rig, version)
 
     def _read_result(self, rig: str, version: str) -> dict:
         """무결성을 검사하고 정상 결과만 읽는다."""
-        path = self.result_path(rig, version)
-        manifest = json.loads((path / MANIFEST_FILE).read_text(encoding="utf-8"))["sha256"]
-        if not isinstance(manifest, dict) or not {STEREO_FILE, REPORT_FILE} <= manifest.keys() or any(
-                "/" in name or "\\" in name or ":" in name or name in ("", ".", "..")
-                or (path / name).is_symlink() for name in manifest):
-            raise ResultIntegrityError("결과 목록의 파일 경로 또는 필수 파일이 올바르지 않습니다.")
-        return load_stereo_result(path, verify=True)
+        return self.results_repo.load(rig, version, verify=True)
 
     def results(self) -> list[dict]:
         """저장된 버전의 합격 여부와 무결성을 최신순으로 반환한다."""
-        rows = []
-        for path in sorted(list_results(self.results_root), key=lambda p: p.name, reverse=True):
-            rig, version = path.parent.name, path.name
-            row = {"rig": rig, "version": version, "integrity": False}
-            try:
-                result = self._read_result(rig, version)
-            except (ResultIntegrityError, OSError, ValueError, KeyError, TypeError, cv2.error) as e:
-                row["integrity_error"] = str(e)
-            else:
-                row.update(integrity=True, passed=result["report"].get("passed"),
-                           baseline_mm=result["baseline_mm"])
-            rows.append(row)
-        return rows
+        return self.results_repo.rows()
 
     def result_detail(self, rig: str, version: str) -> dict:
         """결과 행렬, 검증 지표, 검사 상태와 다운로드할 파일 목록을 반환한다."""
-        path = self.result_path(rig, version)
-        files = sorted(p.name for p in path.iterdir() if p.is_file() and not p.is_symlink())
+        files = self.results_repo.files(rig, version)
         out = {"rig": rig, "version": version, "files": files}
         try:
             result = self._read_result(rig, version)
-        except (ResultIntegrityError, OSError, ValueError, KeyError, TypeError, cv2.error) as e:
+        except READ_ERRORS as e:
             return {**out, "integrity": False, "integrity_error": str(e)}
         result.pop("path")
-        return {**out, **{k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in result.items()},
-                "integrity": True}
+        return {**out, **jsonable(result), "integrity": True}
 
     def rectify_preview(self, rig: str, version: str, width: int):
         """무결성과 리그 일치를 검증하고 실시간 정렬 JPEG를 만드는 함수를 반환한다."""
@@ -736,7 +786,7 @@ class StereoService:
             result = self._read_result(rig, version)
         except FileNotFoundError:
             raise
-        except (ResultIntegrityError, OSError, ValueError, KeyError, TypeError, cv2.error) as e:
+        except READ_ERRORS as e:
             raise ServiceError(f"스테레오 결과를 읽을 수 없습니다: {e}") from e
         with self._lock:
             camera, info = self.rig, self._info

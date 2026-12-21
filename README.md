@@ -21,13 +21,23 @@ config/          설정 (사람이 수정)
   rigs/            스테레오 리그 설정 (왼쪽/오른쪽 카메라 시리얼, 설계 간격·각도, 동기 방식)
   boards/          체커보드 사양 (A4 9x6 코너, 25 mm 기본값)
   calibration.yaml 자동 촬영 / 이상치 제거 / 합격 기준
-core/            카메라 관련 코드 전부 (pypylon 래퍼, FakeCamera, 프로파일 로더, 카메라 검색/선택,
-                 스테레오 리그 rig.py / 동기화 sync.py / 가짜 스테레오 리그 fake_stereo.py)
+core/            카메라 관련 코드 전부 (카메라 공통 부모 base.py, pypylon 래퍼 camera.py, FakeCamera,
+                 프로파일 로더, 카메라 검색/선택, 카메라 묶음 공통 부모 group.py,
+                 스테레오 리그 rig.py / 동기화 sync.py / 가짜 스테레오 리그 fake_stereo.py,
+                 멀티 카메라(최대 8대) multi.py)
 calib/           캘리브레이션 알고리즘 (검출, 계산, 이상치 제거, 결과 저장, 보드 PDF)
                  화면 판정 view_check.py 는 모노·스테레오 공용, 스테레오는 stereo*.py
 app/cli.py       명령줄 도구 (스테레오 명령은 app/stereo_cli.py)
 app/server.py    웹 서버 (FastAPI): API 경로
 app/service.py   웹 서버의 중심: 카메라 단독 점유, 프레임 처리 스레드, 세션/결과 관리
+app/multiview_*.py  멀티 뷰 (카메라 최대 8대 격자 화면), 격자 합성은 app/grid.py
+app/device_modes.py 모노·스테레오·멀티 뷰 사이 카메라 점유 전환
+app/camera_hub.py   카메라 한 대 연결·끊김·자동 재연결 (모노 서비스가 사용)
+app/mono_routes.py  모노 API 라우터 (스테레오·멀티 뷰도 각자 *_routes.py)
+app/annotate_*.py   라벨링 웹 API, app/auth*.py 로그인·역할
+annotate/        라벨링 (카메라와 무관): 도형 shapes.py, 라벨 정의 schema.py, 작업·검수 workflow.py,
+                 데이터셋 저장·COCO 내보내기 dataset.py
+config/labels/   라벨 카테고리·도형·추가 정보 정의
 web/             웹 화면 (HTML/CSS/JS, 빌드 도구 없음)
 tests/           합성 이미지 테스트 (카메라 불필요)
 data/            캡처 이미지, 결과 (git 제외)
@@ -106,6 +116,19 @@ set PYLON_CAMEMU=1
 
 결과는 `data/results_stereo/<리그 이름>/<날짜_시간>/` 에 모노와 같은 규칙(새 버전, 읽기 전용, 해시)으로 저장된다:
 `stereo.yaml` (K1, D1, K2, D2, R, T, E, F, R1, R2, P1, P2, Q), `report.json` (검증 지표, 쌍별 오차), `left.yaml` / `right.yaml` (ROS camera_info 형식).
+
+## 멀티 뷰 (카메라 최대 8대 동시 보기)
+
+웹: `python -m app.cli serve [--fake]` 후 **멀티 뷰** 탭. 카메라를 골라 연결하면 1 / 2 / 4 / 6 / 8 칸 격자로 보여준다
+(3대 → 4칸). 칸마다 자기 카메라 프로파일을 쓰고, 노출·게인은 지금 연결에만 바꿀 수 있다. 설정은 `config/app.yaml` 의 `multiview`.
+구조와 앞으로의 확장 계획은 `docs/EXTENSIBILITY.md`.
+
+## 라벨링 (저작도구)
+
+멀티 뷰 탭 **데이터셋에 저장** 으로 칸별 원본을 모은 뒤 **라벨링** 탭에서 사각형·다각형·키포인트 라벨을 달고,
+검수 요청 → 1차 승인 → 2차 승인(또는 반려) 순서로 검수한다. 완료된 사진은 COCO JSON 으로 내보낸다.
+라벨 정의는 `config/labels/default.yaml`, 저장 위치는 `data/dataset/`. 여러 사람이 쓸 때는
+`python -m app.cli user add 이름 --role worker|reviewer|admin` 으로 사용자를 만들고 `config/app.yaml` 의 `auth.enabled: true`.
 
 ## 결과
 

@@ -19,22 +19,22 @@ import datetime as dt
 import json
 import logging
 import re
+import shutil
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 
-from calib import (ResultIntegrityError, get_active_result, list_results, load_result, save_result,
-                   set_active_result)
+from calib import ResultIntegrityError, save_result
+from calib.repository import MonoResultRepository
 from calib.capture_policy import FrameState, GuidedSession
 from calib.guide import generate_targets, min_working_distance
 from calib.patterns import detect_checkerboard
 from core import (CONFIG_DIR, PROJECT_ROOT, FakeCamera, ProfileError, discover_cameras,
-                  list_profiles, load_app_config, load_board, load_calibration_config, load_profile,
-                  open_device)
+                  list_profiles, load_app_config, load_board, load_calibration_config, load_profile)
+from .camera_hub import RECONNECT_INTERVAL_S, CameraHub
 from .guided import GREEN, TEAL, render
 from .streaming import FramePublisher
 from .ui_text import draw_texts
@@ -55,7 +55,6 @@ class ServiceError(Exception):
 class ConfirmRequired(ServiceError):
     """사용자 확인이 필요한 동작 (웹 API 에서 409). 같은 요청을 force=True 로 다시 보내면 진행한다."""
 
-RECONNECT_INTERVAL_S = 3.0  # 카메라 연결이 끊겼을 때 다시 연결을 시도하는 간격 (초)
 
 
 class CalibService:
@@ -90,6 +89,7 @@ class CalibService:
         self.board_name = board_name or app_cfg.get("active_board")  # 현재 보드 이름
         self.data_root = Path(data_root) if data_root else PROJECT_ROOT / app_cfg.get("data_dir", "data")  # 캡처·결과 최상위 폴더
         self.results_root = self.data_root / "results"  # 결과 폴더 (data/results)
+        self.results_repo = MonoResultRepository(self.results_root)  # 결과 저장소 (목록·경로·읽기·사용 버전)
         self.stream_width = stream_width  # 웹 영상 가로 크기 (px)
         self.pub: FramePublisher[np.ndarray] = FramePublisher(jpeg_quality)
         self.fake_speed = fake_speed  # 가상의 손 속도
@@ -99,10 +99,7 @@ class CalibService:
         self.board = load_board(self.board_name, self.config_dir)  # 현재 보드 사양
         self.calib_cfg = load_calibration_config(self.config_dir)  # calibration.yaml 기준값
 
-        self.cam = None  # 열린 카메라 (Camera / FakeCamera). 연결 안 됐으면 None
-        self.device: dict[str, Any] | None = None     # 연결된(또는 연결 시도한) 장치
-        self.camera_error: str | None = None  # 마지막 연결 실패 이유 (없으면 None)
-        self._cam_info: dict[str, Any] = {}  # 카메라 정보 캐시 (모델, 시리얼 등)
+        self.hub = CameraHub(self.config_dir, lambda: RECONNECT_INTERVAL_S)  # 카메라 한 대 연결 관리 (열기·닫기·끊김·자동 재연결)
 
         self._lock = threading.RLock()        # 세션 상태 보호
         self._worker: threading.Thread | None = None  # 프레임 처리 스레드 (_run)
@@ -112,13 +109,58 @@ class CalibService:
         self.session_distance_mm: float | None = None  # 현재 세션의 가이드 작업 거리 (mm, None 이면 board_fill 사용)
         self.session_state = SESSION_IDLE  # 세션 단계: idle / capturing / calibrating / done / stopped
         self.session_started: str | None = None  # 세션 시작 시각 (ISO 문자열)
+        self.session_recapture: dict[str, Any] | None = None  # 골라서 다시 찍기 세션이면 원래 결과와 고른 사진
         self.last_state: FrameState | None = None  # 마지막 프레임 판정 결과 (FrameState)
         self.last_calibration: dict[str, Any] | None = None  # 마지막 계산 요약 (rms, coverage, passed, saved ...)
-        self._auto_reconnect = False  # True: 연결이 끊기면 같은 카메라에 자동으로 다시 연결 (사용자가 '연결 끊기' 하면 False)
-        self._next_reconnect = 0.0  # 다음 자동 재연결 시도 시각 (monotonic 초)
         self._min_distance_cache: tuple | None = None  # (프로파일, 보드, 기울기) → 최소 작업 거리 (mm)
         self._fake_hand = None  # 임시 카메라 세션의 가상의 손 (SimulatedHand)
         self._fake_idle_pose = None  # 세션이 없을 때 보드를 둘 자세
+
+    # ================================================================== 연결 상태 (CameraHub 에 맡김)
+    @property
+    def cam(self):
+        """열린 카메라 (Camera / FakeCamera). 연결 안 됐으면 None.
+
+        반환:
+            카메라 객체 또는 None.
+        """
+        return self.hub.cam
+
+    @property
+    def device(self) -> dict[str, Any] | None:
+        """연결된(또는 연결 시도한) 장치.
+
+        반환:
+            장치 dict 또는 None.
+        """
+        return self.hub.device
+
+    @property
+    def camera_error(self) -> str | None:
+        """마지막 연결 실패·끊김 이유.
+
+        반환:
+            이유 문자열 또는 None.
+        """
+        return self.hub.error
+
+    @camera_error.setter
+    def camera_error(self, value: str | None) -> None:
+        """연결 오류 문구를 바꾼다.
+
+        인자:
+            value: 새 문구 (None 이면 지움).
+        """
+        self.hub.error = value
+
+    @property
+    def _cam_info(self) -> dict[str, Any]:
+        """카메라 정보 캐시 (모델, 시리얼 등).
+
+        반환:
+            정보 dict.
+        """
+        return self.hub.info
 
     # ================================================================== 시작 / 종료
     def start(self) -> None:
@@ -201,15 +243,14 @@ class CalibService:
             self._check_busy("연결을 끊을")
             self._confirm_discard(force)
             self._reset_session()
-            self._close_camera()
-            self._auto_reconnect = False
-            self.camera_error = None
+            self.hub.disconnect()
+            self.pub.clear()
         return self.camera_status()
 
     def owns_camera(self) -> bool:
         """카메라 연결 또는 자동 재연결 예약이 남았는지 반환한다."""
         with self._lock:
-            return self.cam is not None or self._auto_reconnect
+            return self.hub.owns()
 
     def reconnect(self) -> dict:
         """같은 카메라에 다시 연결 (케이블/전원 문제 해결 후).
@@ -258,50 +299,31 @@ class CalibService:
         self.last_calibration, self._fake_hand = None, None
 
     def _open_camera(self, dev: dict, profile=None) -> None:
-        """core.open_device 로 카메라를 만들어 열고 스트림을 시작한다. 실패해도 예외를 내지 않고 camera_error 에 기록한다
+        """CameraHub 로 카메라를 열고 스트림을 시작한다. 실패해도 예외를 내지 않고 camera_error 에 기록한다
         (카메라가 없어도 웹 서버와 결과 조회는 동작해야 하므로).
 
         인자:
             dev: 연결할 장치 dict.
             profile: 강제로 쓸 프로파일 (프로파일 선택 시). None 이면 장치에 맞는 것.
         """
-        self.camera_error = None
-        self.device = {k: v for k, v in dev.items() if k != "connected"}
-        self._auto_reconnect = True
-        cam = None
-        try:
-            cam, prof = open_device(dev, profile=profile, config_dir=self.config_dir,
-                                    seed=None, pose_provider=self._fake_pose)
-            if isinstance(cam, FakeCamera):   # 합성 영상은 조금 빠르게 (가상의 손 움직임용, 결과 기록용 프로파일은 그대로)
+        def prepare(cam, prof) -> None:
+            """열기 직전: 서비스 프로파일을 바꾸고, 가상 카메라는 조금 빠르게 (가상의 손 움직임용).
+
+            인자:
+                cam: 열 카메라 객체.
+                prof: 적용할 프로파일.
+            """
+            if isinstance(cam, FakeCamera):   # 결과 기록용 프로파일은 그대로, 카메라 쪽 복사본만 빠르게
                 cam.profile = copy.deepcopy(prof)
                 cam.profile.acquisition.frame_rate = min(prof.acquisition.frame_rate * 2, 20.0)
             self.profile, self.profile_name = prof, prof.name
             self._fake_idle_pose = None
-            cam.open()
-            cam.start_stream()
-            self.cam = cam
-            self._cam_info = cam.info()
-            log.info("카메라 연결: %s", self._cam_info)
-        except Exception as e:  # 카메라가 없어도 웹 서버는 떠 있어야 한다 (결과 조회 등)
-            log.error("카메라 연결 실패 (%s): %s", dev.get("id"), e)
-            if cam is not None:   # 열기는 됐는데 스트림 시작 등에서 실패하면 닫아서 점유를 풀어 준다
-                try:
-                    cam.close()
-                except Exception as ce:  # pragma: no cover
-                    log.warning("실패한 카메라 닫기 오류: %s", ce)
-            self.cam = None
-            self.camera_error = str(e)
-            self._cam_info = {}
+
+        self.hub.open(dev, profile=profile, prepare=prepare, seed=None, pose_provider=self._fake_pose)
 
     def _close_camera(self) -> None:
         """카메라를 닫고 마지막 원본 프레임을 비운다."""
-        if self.cam is not None:
-            try:
-                self.cam.close()
-            except Exception as e:  # pragma: no cover
-                log.warning("카메라 닫기 오류: %s", e)
-            self.cam = None
-            self._cam_info = {}
+        self.hub.close()
         self.pub.clear()
 
     # ================================================================== 가짜 카메라 (시뮬레이션)
@@ -362,23 +384,19 @@ class CalibService:
         인자:
             cam: 멈춘 카메라 객체.
         """
-        err = cam.stream_error
-        log.error("카메라 스트림 중단: %s", err)
+        log.error("카메라 스트림 중단: %s", cam.stream_error)
         with self._lock:
-            if self.cam is not cam:     # 그 사이 다른 카메라로 바뀌었으면 무시
+            if not self.hub.mark_lost(cam):     # 그 사이 다른 카메라로 바뀌었으면 무시
                 return
-            self._close_camera()
-            self.camera_error = f"{err} 자동으로 다시 연결을 시도합니다."
-            self._next_reconnect = time.monotonic() + RECONNECT_INTERVAL_S
+            self.pub.clear()
         self._set_banner("카메라 연결이 끊겼습니다", "Camera disconnected", 5.0)
 
     def _try_reconnect(self) -> None:
         """끊긴 카메라에 RECONNECT_INTERVAL_S 간격으로 다시 연결을 시도한다 (사용자가 '연결 끊기' 했으면 하지 않음)."""
-        if not self._auto_reconnect or self.device is None or time.monotonic() < self._next_reconnect:
+        if not self.hub.reconnect_due():
             return
-        self._next_reconnect = time.monotonic() + RECONNECT_INTERVAL_S
         with self._lock:
-            if self.cam is not None or not self._auto_reconnect:
+            if self.cam is not None or not self.hub.auto_reconnect:
                 return
             err = self.camera_error
             self._open_camera(self.device, profile=self.profile)
@@ -564,34 +582,143 @@ class CalibService:
             while svc.status()['state'] != 'done': time.sleep(1)
         """
         with self._lock:
-            if self.cam is None:
-                raise ServiceError(f"카메라가 연결되어 있지 않습니다: {self.camera_error}")
-            if self.session_state in (SESSION_CAPTURING, SESSION_CALIBRATING):
-                raise ServiceError("이미 촬영 중입니다.")
-            ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-            out = self.data_root / "captures" / ts
-            n = 1
-            while out.exists():
-                n += 1
-                out = self.data_root / "captures" / f"{ts}_{n}"
-            cfg = copy.deepcopy(self.calib_cfg)
-            if distance_mm is not None:
-                distance_mm = self._check_distance(distance_mm)
-                cfg.setdefault("guide", {})["working_distance_mm"] = distance_mm
+            self._check_can_start()
+            out = self._new_capture_dir()
+            cfg = self._session_config(distance_mm)
             try:
-                self.session = GuidedSession(self.profile, self.board, cfg, out)
+                session = GuidedSession(self.profile, self.board, cfg, out)
             except (ValueError, ProfileError) as e:
                 raise ServiceError(f"가이드를 만들 수 없습니다: {e}") from e
-            self.session_distance_mm = cfg.get("guide", {}).get("working_distance_mm")
-            if isinstance(self.cam, FakeCamera):
-                from calib.simulate import SimulatedHand
-                self._fake_hand = SimulatedHand(self.session, seed=None, speed=self.fake_speed)
-            self.session_state = SESSION_CAPTURING
-            self.session_started = dt.datetime.now().isoformat(timespec="seconds")
-            self.last_state = None
-            self.last_calibration = None
-            self._set_banner("가이드 촬영 시작", "Guided capture started", 2.0)
+            self._install_session(session, cfg, None)
             log.info("세션 시작: %s", out)
+        return self.status()
+
+    def _check_can_start(self) -> None:
+        """새 세션을 시작할 수 있는지 확인한다 (잠금 안에서 부른다).
+
+        예외:
+            ServiceError: 카메라 미연결 또는 이미 촬영·계산 중.
+        """
+        if self.cam is None:
+            raise ServiceError(f"카메라가 연결되어 있지 않습니다: {self.camera_error}")
+        if self.session_state in (SESSION_CAPTURING, SESSION_CALIBRATING):
+            raise ServiceError("이미 촬영 중입니다.")
+
+    def _new_capture_dir(self) -> Path:
+        """새 촬영 폴더 경로 (data/captures/<시각>, 이미 있으면 _2, _3 ...). 폴더는 세션이 만든다.
+
+        반환:
+            폴더 경로.
+        """
+        ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out = self.data_root / "captures" / ts
+        n = 1
+        while out.exists():
+            n += 1
+            out = self.data_root / "captures" / f"{ts}_{n}"
+        return out
+
+    def _session_config(self, distance_mm: float | None) -> dict:
+        """이번 세션의 기준값 (거리를 주면 가이드 작업 거리를 바꾼 사본).
+
+        인자:
+            distance_mm: 작업 거리 (mm) 또는 None.
+
+        반환:
+            calibration.yaml 사본.
+
+        예외:
+            ServiceError: 거리가 허용 범위 밖일 때.
+        """
+        cfg = copy.deepcopy(self.calib_cfg)
+        if distance_mm is not None:
+            distance_mm = self._check_distance(distance_mm)
+            cfg.setdefault("guide", {})["working_distance_mm"] = distance_mm
+        return cfg
+
+    def _install_session(self, session: GuidedSession, cfg: dict, recapture: dict | None) -> None:
+        """만든 세션을 현재 세션으로 걸고 촬영 상태로 바꾼다 (잠금 안에서 부른다).
+
+        인자:
+            session: 새 GuidedSession.
+            cfg: 이 세션의 기준값.
+            recapture: 골라서 다시 찍기 정보 (일반 세션이면 None).
+        """
+        self.session = session
+        self.session_recapture = recapture
+        self.session_distance_mm = cfg.get("guide", {}).get("working_distance_mm")
+        if isinstance(self.cam, FakeCamera):
+            from calib.simulate import SimulatedHand
+            self._fake_hand = SimulatedHand(session, seed=None, speed=self.fake_speed)
+        self.session_state = SESSION_CAPTURING
+        self.session_started = dt.datetime.now().isoformat(timespec="seconds")
+        self.last_state = None
+        self.last_calibration = None
+        if recapture:
+            n = len(recapture["redo_targets"])
+            self._set_banner(f"골라서 다시 찍기 시작: {n}곳", f"Recapture {n} targets", 3.0)
+        else:
+            self._set_banner("가이드 촬영 시작", "Guided capture started", 2.0)
+
+    def start_recapture(self, serial: str, version: str, names: list[str],
+                        distance_mm: float | None = None) -> dict:
+        """저장된 결과에서 고른 사진만 다시 찍는 세션을 시작한다. 나머지 사진은 새 촬영 폴더로 복사해 그대로 쓰고,
+        고른 위치를 다 찍으면 자동으로 다시 계산해서 새 결과 버전으로 저장한다 (원래 결과와 사진은 그대로 둔다).
+
+        인자:
+            serial: 결과의 카메라 시리얼.
+            version: 결과 버전.
+            names: 다시 찍을 사진 이름들 (결과 화면의 촬영 사진 목록에 있는 이름).
+            distance_mm: 가이드 작업 거리 (mm). None 이면 원래 촬영 때 거리 (기록이 없으면 기본값).
+
+        반환:
+            status() 결과.
+
+        예외:
+            ServiceError: 카메라가 다르거나, 촬영 폴더가 없거나, 고른 사진이 없거나 목록에 없을 때, 이미 촬영 중일 때.
+            FileNotFoundError: 결과 버전이 없을 때.
+        """
+        from .result_images import mono_images
+        path = self.result_path(serial, version)
+        listing = mono_images(path)
+        items = {it["name"]: it for it in listing["items"]}
+        redo = list(dict.fromkeys(names or []))
+        if not redo:
+            raise ServiceError("다시 찍을 사진을 하나 이상 고르세요.")
+        unknown = [n for n in redo if n not in items]
+        if unknown:
+            raise ServiceError(f"이 결과의 사진이 아닙니다: {', '.join(unknown)}")
+        if not listing["folder_found"]:
+            raise ServiceError(f"원래 촬영 폴더를 찾지 못했습니다: {listing['folder']}")
+        try:
+            meta = (json.loads((path / "report.json").read_text(encoding="utf-8")).get("meta") or {})
+        except (OSError, ValueError):
+            meta = {}
+        if distance_mm is None:
+            distance_mm = meta.get("guide_distance_mm")
+        keep = [n for n, it in items.items() if it["status"] == "used" and n not in redo]
+        with self._lock:
+            self._check_can_start()
+            if self.camera_serial() != serial:
+                raise ServiceError(f"이 결과는 다른 카메라({serial})의 결과입니다. 그 카메라를 연결한 뒤 다시 하세요.")
+            out = self._new_capture_dir()
+            cfg = self._session_config(distance_mm)
+            profile, board = self.profile, self.board
+        cam_meta = meta.get("camera") or {}
+        if cam_meta.get("width") and (cam_meta["width"], cam_meta.get("height")) != tuple(profile.image_size):
+            raise ServiceError("결과를 만든 영상 크기와 지금 카메라 설정의 영상 크기가 다릅니다.")
+        try:
+            # 사진 검출은 몇 초 걸릴 수 있어 잠금 밖에서 한다 (영상 갱신이 멈추지 않게)
+            session = GuidedSession(profile, board, cfg, out)
+            seeded = session.seed_from(listing["folder"], keep, redo)
+        except (ValueError, ProfileError) as e:
+            if out.exists() and not any(out.glob("*.png")):
+                shutil.rmtree(out, ignore_errors=True)
+            raise ServiceError(f"다시 찍기를 준비할 수 없습니다: {e}") from e
+        with self._lock:
+            self._check_can_start()
+            self._install_session(session, cfg, {"serial": serial, "version": version, "redo": redo, **seeded})
+            log.info("골라서 다시 찍기 시작: %s (원래 %s/%s, 다시 %s)", out, serial, version, redo)
         return self.status()
 
     def stop_session(self) -> dict:
@@ -790,7 +917,9 @@ class CalibService:
                         "camera": self._cam_info, "camera_settings": self._camera_settings(),
                         "calibration_config": self.calib_cfg, "acceptance": acc, "passed": passed,
                         "session_dir": str(sess.out_dir), "session_started": self.session_started,
-                        "source": "web"}
+                        "guide_distance_mm": self.session_distance_mm, "source": "web"}
+                if self.session_recapture:
+                    meta["recapture_of"] = {k: self.session_recapture[k] for k in ("serial", "version", "redo")}
                 path = save_result(r, self.results_root, serial, meta=meta,
                                    extra_report=rep.to_dict())
                 info["saved"] = {"serial": serial, "version": path.name}
@@ -814,10 +943,7 @@ class CalibService:
         반환:
             설정 dict (카메라가 없으면 빈 dict).
         """
-        try:
-            return self.cam.current_settings() if self.cam is not None else {}
-        except Exception as e:  # pragma: no cover
-            return {"error": str(e)}
+        return self.hub.settings()
 
     # ================================================================== 상태
     def camera_serial(self) -> str:
@@ -826,7 +952,7 @@ class CalibService:
         반환:
             시리얼 문자열.
         """
-        return str(self._cam_info.get("serial") or self.profile.camera.serial or "unknown")
+        return self.hub.serial(self.profile.camera.serial)
 
     def camera_status(self) -> dict:
         """카메라 연결 상태, 장치, 정보, fps, 프로파일, 보드.
@@ -882,6 +1008,7 @@ class CalibService:
                     "targets": prog["targets"],
                     "captures": [c["name"] for c in sess.captures],
                     "distance_mm": self.session_distance_mm,
+                    "recapture": self.session_recapture,
                 }
             if st is not None and self.session_state in (SESSION_CAPTURING, SESSION_CALIBRATING):
                 d = st.to_dict()
@@ -971,28 +1098,7 @@ class CalibService:
         반환:
             [{serial, version, active, rms, n_images, coverage, passed, fx, fy, integrity}] (최신 버전부터).
         """
-        out = []
-        for path in list_results(self.results_root):
-            serial, version = path.parent.name, path.name
-            item: dict[str, Any] = {"serial": serial, "version": version,
-                                    "active": get_active_result(self.results_root, serial) == version}
-            try:
-                rep = json.loads((path / "report.json").read_text(encoding="utf-8"))
-                s = rep.get("summary", {})
-                item.update(rms=s.get("rms_px"), n_images=s.get("n_images"),
-                            coverage=rep.get("coverage"), passed=rep.get("meta", {}).get("passed"),
-                            fx=s.get("fx"), fy=s.get("fy"))
-            except (OSError, ValueError) as e:
-                item["error"] = str(e)
-            try:
-                load_result(path, verify=True)
-                item["integrity"] = True
-            except ResultIntegrityError as e:
-                item["integrity"] = False
-                item["integrity_error"] = str(e)
-            out.append(item)
-        out.sort(key=lambda x: x["version"], reverse=True)
-        return out
+        return self.results_repo.rows()
 
     def result_path(self, serial: str, version: str) -> Path:
         """목록에 있는 결과만 허용 (경로 조작 방지).
@@ -1007,10 +1113,7 @@ class CalibService:
         예외:
             FileNotFoundError: 목록에 없을 때.
         """
-        for p in list_results(self.results_root):
-            if p.parent.name == serial and p.name == version:
-                return p
-        raise FileNotFoundError(f"{serial}/{version}")
+        return self.results_repo.path(serial, version)
 
     def result_detail(self, serial: str, version: str) -> dict:
         """결과 한 버전의 상세. 파일이 변경되었으면 integrity=False 와 이유를 함께 돌려준다.
@@ -1025,20 +1128,20 @@ class CalibService:
         예외:
             FileNotFoundError: 버전이 없을 때.
         """
-        path = self.result_path(serial, version)
+        repo = self.results_repo
         integrity, err = True, None
         try:
-            r = load_result(path, verify=True)
+            r = repo.load(serial, version, verify=True)
         except ResultIntegrityError as e:
             integrity, err = False, str(e)
-            r = load_result(path, verify=False)
+            r = repo.load(serial, version, verify=False)
         return {
             "serial": serial, "version": version, "integrity": integrity, "integrity_error": err,
-            "active": get_active_result(self.results_root, serial) == version,
+            "active": repo.active(serial) == version,
             "camera_matrix": np.asarray(r["camera_matrix"]).tolist(),
             "dist_coeffs": np.asarray(r["dist_coeffs"]).ravel().tolist(),
             "rms": r["rms"], "image_size": r["image_size"], "report": r["report"],
-            "files": sorted(p.name for p in path.iterdir() if p.is_file()),
+            "files": repo.files(serial, version),
         }
 
     def activate_result(self, serial: str, version: str) -> dict:
@@ -1054,9 +1157,8 @@ class CalibService:
         예외:
             ServiceError: 결과가 변경되었을 때. FileNotFoundError: 버전이 없을 때.
         """
-        self.result_path(serial, version)
         try:
-            return set_active_result(self.results_root, serial, version)
+            return self.results_repo.set_active(serial, version)
         except ResultIntegrityError as e:
             raise ServiceError(f"변경된 결과는 사용할 수 없습니다: {e}") from e
 
@@ -1113,7 +1215,7 @@ class CalibService:
         cache = getattr(self, "_undist_cache", None)
         if cache is not None and cache[0] == key:
             return cache[1]
-        r = load_result(self.result_path(serial, version), verify=False)
+        r = self.results_repo.load(serial, version, verify=False)
         if (frame_shape[1], frame_shape[0]) != tuple(r["image_size"]):
             raise ServiceError("현재 카메라 해상도가 결과의 해상도와 다릅니다.")
         s = width / frame_shape[1]

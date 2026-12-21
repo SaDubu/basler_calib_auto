@@ -9,9 +9,13 @@ from .errors import (CameraError, CameraNotFoundError, CameraNotOpenError, GrabE
                      ProfileError)
 from .profile import (CONFIG_DIR, PROJECT_ROOT, BoardSpec, CameraProfile, list_profiles,
                       load_app_config, load_board, load_calibration_config, load_profile)
+from .base import CameraBase, FrameBuffer
 from .camera import Camera, list_devices
 from .fake import FakeCamera
-from .discovery import discover_cameras, find_device, open_device, placeholder_devices
+from .discovery import (DeviceInfo, discover_cameras, find_device, open_device, placeholder_devices,
+                        practice_devices)
+from .group import CameraGroup
+from .multi import MAX_CAMERAS, CameraSlot, MultiCamera
 
 
 def open_camera(profile: CameraProfile | None = None, fake: bool = False, **fake_kwargs):
@@ -38,8 +42,9 @@ def open_camera(profile: CameraProfile | None = None, fake: bool = False, **fake
 
 
 __all__ = [
-    "Camera", "FakeCamera", "open_camera", "list_devices",
-    "discover_cameras", "find_device", "open_device", "placeholder_devices",
+    "CameraBase", "FrameBuffer", "Camera", "FakeCamera", "open_camera", "list_devices",
+    "DeviceInfo", "discover_cameras", "find_device", "open_device", "placeholder_devices", "practice_devices",
+    "CameraGroup", "MultiCamera", "CameraSlot", "MAX_CAMERAS",
     "CameraProfile", "BoardSpec", "load_profile", "load_board", "list_profiles",
     "load_app_config", "load_calibration_config", "CONFIG_DIR", "PROJECT_ROOT",
     "CameraError", "CameraNotFoundError", "CameraNotOpenError", "GrabError", "ProfileError",

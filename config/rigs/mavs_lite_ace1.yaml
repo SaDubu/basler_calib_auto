@@ -1,0 +1,17 @@
+# Basler ace 1 acA2500-14gm 두 대를 사용하는 스테레오 리그.
+# python -m app.cli devices 로 확인한 시리얼을 좌우 위치에 맞게 따옴표 안에 적는다.
+# 노출과 게인은 두 카메라가 공유하는 config/cameras/aca2500-14gm.yaml에서 설정한다.
+rig:
+  name: mavs_lite_ace1
+  cameras:
+    - {role: left,  profile: aca2500-14gm, serial: null}
+    - {role: right, profile: aca2500-14gm, serial: null}
+  # 아래는 기존 MAVS Lite 배치에서 가져온 가이드 초기값이다. 실물 배치에 맞게 확인한다.
+  nominal_baseline_mm: 387
+  nominal_toe_in_deg: 8
+  working_range_mm: [747, 1222]
+
+sync:
+  mode: software_trigger  # 정지한 체커보드용. PC가 매 주기 좌우에 순서대로 촬영 명령을 보낸다.
+  trigger_hz: 5
+  max_pair_dt_ms: 30

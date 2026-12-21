@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import shutil
 import time
 from pathlib import Path
 
@@ -26,6 +28,34 @@ from .patterns import detect_checkerboard
 from .view_check import DEFAULT_GUIDE_CFG, Check, Cues, FrameState, ViewChecker  # noqa: F401
 
 log = logging.getLogger(__name__)
+_TARGET_RE = re.compile(r"_t(\d+)_")
+_INDEX_RE = re.compile(r"^(?:img|pair)_(\d+)_")
+
+
+def target_id_from_name(name: str) -> int | None:
+    """가이드 촬영 사진 이름에서 목표 번호를 꺼낸다 (예: 'img_003_t02_front.png' → 2).
+
+    인자:
+        name: 사진(또는 쌍) 이름.
+
+    반환:
+        목표 번호, 가이드 없이 찍은 사진이면 None.
+    """
+    m = _TARGET_RE.search(name)
+    return int(m.group(1)) if m else None
+
+
+def name_index(name: str) -> int:
+    """사진(또는 쌍) 이름의 일련번호 (예: 'img_003_t02_front.png' → 3, 없으면 0).
+
+    인자:
+        name: 이름.
+
+    반환:
+        번호.
+    """
+    m = _INDEX_RE.match(name)
+    return int(m.group(1)) if m else 0
 
 class GuidedSession:
     """가이드 촬영 세션. 목표 목록을 만들고, 프레임마다 판정해서 조건이 맞으면 자동 저장하고,
@@ -68,7 +98,58 @@ class GuidedSession:
         self._cooldown_until = 0.0  # 이 시각 전에는 자동 촬영 안 함 (연속 촬영 방지)
         self.revision = 0  # 사진을 저장할 때마다 +1 (장수가 같아도 사진이 바뀌었는지 알 수 있게)
         self._auto_calibrated_rev = -1  # 마지막으로 자동 계산한 시점의 revision
+        self._next_idx = 1  # 다음 사진 번호 (이어 찍기에서 가져온 사진 이름과 겹치지 않게)
         self._advance()
+
+    # ------------------------------------------------------------------ 골라서 다시 찍기
+    def seed_from(self, prev_dir: str | Path, keep: list[str], redo: list[str]) -> dict:
+        """이전 촬영에서 고른 사진만 다시 찍도록 세션을 준비한다.
+
+        keep 사진은 이 세션 폴더로 복사하고 코너를 다시 검출해 그대로 쓴다. redo 사진의 목표는 재촬영 대상으로,
+        나머지 목표는 건너뜀으로 둔다. 그러면 redo 위치만 안내하고, 다 찍으면 자동으로 다시 계산한다.
+
+        인자:
+            prev_dir: 이전 촬영 폴더 (사진은 그 폴더나 rejected/ 에 있다).
+            keep: 그대로 쓸 사진 이름들.
+            redo: 다시 찍을 사진 이름들 (이름의 _tNN_ 으로 목표를 찾는다).
+
+        반환:
+            {kept: [이름], redo_targets: [목표 id], failed: [검출 실패로 다시 찍게 된 이름]}.
+
+        예외:
+            ValueError: 다시 찍을 목표가 하나도 없을 때.
+        """
+        prev = Path(prev_dir)
+        by_id = {t.id: t for t in self.targets}
+        redo_ids: list[int] = []
+        failed: list[str] = []
+        for name in keep:
+            src = next((p for p in (prev / name, prev / "rejected" / name) if p.is_file()), None)
+            tid = target_id_from_name(name)
+            img = cv2.imread(str(src), cv2.IMREAD_UNCHANGED) if src else None
+            det = detect_checkerboard(img, self.board, scale=0.5, accurate=True) if img is not None else None
+            if det is None:
+                failed.append(name)
+                if tid in by_id:
+                    redo_ids.append(tid)
+                continue
+            shutil.copy2(src, self.out_dir / name)
+            self.captures.append({"name": name, "target_id": tid, "corners": det.corners})
+            if tid in by_id:
+                by_id[tid].done, by_id[tid].image_name = True, name
+        redo_ids += [tid for tid in map(target_id_from_name, redo) if tid in by_id]
+        if not redo_ids:
+            raise ValueError("다시 찍을 위치를 찾지 못했습니다 (가이드 촬영으로 찍은 사진만 골라서 다시 찍을 수 있습니다).")
+        for t in self.targets:
+            if t.id in redo_ids:
+                t.done, t.recapture, t.skipped = False, True, False
+            elif not t.done:
+                t.skipped = True
+        self._next_idx = max([name_index(c["name"]) for c in self.captures] + [0]) + 1
+        self.revision += 1
+        self._advance()
+        self._save_progress()
+        return {"kept": [c["name"] for c in self.captures], "redo_targets": sorted(set(redo_ids)), "failed": failed}
 
     # ------------------------------------------------------------------ 목표 관리
     def _advance(self) -> None:
@@ -218,7 +299,8 @@ class GuidedSession:
             log.warning("정밀 검출 실패로 저장하지 않음")
             return None
         t = self.current
-        idx = len(self.captures) + 1
+        idx = max(self._next_idx, len(self.captures) + 1)
+        self._next_idx = idx + 1
         tag = f"t{t.id:02d}_{t.pose}" if t is not None else "manual"
         name = f"img_{idx:03d}_{tag}.png"
         cv2.imwrite(str(self.out_dir / name), frame)

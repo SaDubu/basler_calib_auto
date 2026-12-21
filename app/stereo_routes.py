@@ -3,9 +3,9 @@ import asyncio
 
 import cv2
 from fastapi import APIRouter, HTTPException, Request, WebSocket
+from fastapi.responses import Response
 from pydantic import BaseModel
 
-from .service import ConfirmRequired
 from .stereo_draw import side_by_side
 from .web_responses import (call_service, jpeg_response, mjpeg_response, result_file_response,
                             result_zip_response, status_stream)
@@ -31,6 +31,12 @@ class StereoStartBody(BaseModel):
     force: bool = False            # True 면 중지·완료된 이전 세션을 확인 없이 바꿈
 
 
+class RecaptureBody(BaseModel):
+    """결과에서 다시 찍을 쌍 이름들과 이전 세션 교체 확인 여부."""
+    names: list[str]
+    force: bool = False
+
+
 class RawPairBody(BaseModel):
     """원본 쌍 저장 요청: 장면 이름, 패턴 상태, 종류, 메모와 선택 정보."""
     scene_id: str
@@ -43,9 +49,18 @@ class RawPairBody(BaseModel):
     empty_table_id: str | None = None
 
 
-def stereo_router(stereo, mono, mode_lock) -> APIRouter:
-    """웹 요청을 스테레오 서비스로 보내고 장치 점유 전환을 직렬화한다."""
+def stereo_router(stereo, arbiter) -> APIRouter:
+    """웹 요청을 스테레오 서비스로 보내고 장치 점유 전환을 직렬화한다.
+
+    인자:
+        stereo: StereoService.
+        arbiter: 모드 전환 관리자 (ModeArbiter). 다른 모드(모노·멀티 뷰)가 카메라를 쥐고 있으면 확인 후 놓게 한다.
+
+    반환:
+        APIRouter.
+    """
     router = APIRouter()
+    mode_lock = arbiter.lock
 
     @router.get("/api/stereo/rigs")
     def rigs():
@@ -58,10 +73,7 @@ def stereo_router(stereo, mono, mode_lock) -> APIRouter:
         def switch():
             """다른 연결을 해제하기 전에 리그 설정이 유효한지 확인한다."""
             profile = stereo.rig_config(body.rig)
-            if mono.owns_camera():
-                if not body.force:
-                    raise ConfirmRequired("모노 카메라 연결을 끊고 스테레오 리그를 연결할까요?")
-                mono.disconnect(force=True)
+            arbiter.release_others("stereo", body.force)
             return stereo.connect(profile, force=body.force)
 
         with mode_lock:
@@ -171,6 +183,25 @@ def stereo_router(stereo, mono, mode_lock) -> APIRouter:
         """결과 파일 하나를 다운로드한다."""
         path = call_service(stereo.result_path, rig, version)
         return result_file_response(path, name, f"{rig}_{version}")
+
+    @router.get("/api/stereo/results/{rig}/{version}/images")
+    def result_images(rig: str, version: str):
+        """이 결과를 계산할 때 쓴 사진 쌍 목록 (사용, 검증용, 이상치로 빠진 쌍, 조회 전용)."""
+        from .result_images import stereo_images
+        return stereo_images(call_service(stereo.result_path, rig, version))
+
+    @router.get("/api/stereo/results/{rig}/{version}/images/{name}")
+    def result_image(rig: str, version: str, name: str, w: int = 480):
+        """결과에 쓴 사진 쌍 하나를 왼쪽|오른쪽 나란히 붙인 축소 JPEG (report.json 에 적힌 이름만 허용)."""
+        from .result_images import stereo_image_jpeg
+        path = call_service(stereo.result_path, rig, version)
+        return Response(call_service(stereo_image_jpeg, path, name, w), media_type="image/jpeg")
+
+    @router.post("/api/stereo/results/{rig}/{version}/recapture")
+    def result_recapture(rig: str, version: str, body: RecaptureBody):
+        """이 결과에서 고른 쌍만 다시 찍는 촬영을 시작한다 (나머지 쌍은 그대로 쓰고, 다 찍으면 새 버전으로 저장)."""
+        with mode_lock:
+            return call_service(stereo.start_recapture, rig, version, body.names, body.force)
 
     @router.get("/api/stereo/results/{rig}/{version}/download.zip")
     def result_zip(rig: str, version: str):

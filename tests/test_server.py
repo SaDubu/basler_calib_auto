@@ -118,8 +118,36 @@ def test_full_guided_session_to_result(client):
     live = client.get(f"/api/results/{ser}/{ver}/undistort.mjpg?max_frames=3")
     assert live.status_code == 200 and live.content.count(b"\xff\xd8") >= 3   # 실시간 왜곡 보정 영상
     assert client.get(f"/api/results/{ser}/nope/undistort.mjpg").status_code in (400, 404)
+    shots = client.get(f"/api/results/{ser}/{ver}/images").json()   # 결과에 쓴 촬영 사진
+    assert shots["folder_found"] and len(shots["items"]) == d["report"]["summary"]["n_images"] + len(d["report"]["removed"])
+    first = shots["items"][0]
+    assert first["status"] == "used" and first["available"] and first["error_px"] is not None
+    assert client.get(f"/api/results/{ser}/{ver}/images/{first['name']}?w=200").content[:2] == b"\xff\xd8"
+    assert client.get(f"/api/results/{ser}/{ver}/images/session.json").status_code == 404   # 목록에 없는 파일
+    assert client.get(f"/api/results/{ser}/{ver}/images/..%2Fsession.json").status_code == 404
     assert client.post(f"/api/results/{ser}/{ver}/activate").status_code == 200
     assert client.get("/api/results").json()[0]["active"]
+
+    # 골라서 다시 찍기: 고른 2장만 다시 찍고 나머지는 그대로 써서 새 버전으로 저장한다
+    used = [it["name"] for it in shots["items"] if it["status"] == "used"]
+    base = f"/api/results/{ser}/{ver}/recapture"
+    assert client.post(base, json={"names": []}).status_code == 400
+    assert client.post(base, json={"names": ["nope.png"]}).status_code == 400
+    r = client.post(base, json={"names": used[:2]})
+    assert r.status_code == 200, r.text
+    st = r.json()
+    assert st["state"] == "capturing" and st["session"]["captured"] == len(used) - 2
+    assert len(st["session"]["recapture"]["redo_targets"]) == 2
+    assert sum(t["recapture"] for t in st["session"]["targets"]) == 2
+    assert client.post(base, json={"names": used[:1]}).status_code == 400   # 이미 촬영 중
+    wait_for(lambda: client.get("/api/session/status").json()["state"] == "done", timeout=240, step=0.5)
+    cal2 = client.get("/api/session/status").json()["last_calibration"]
+    assert cal2["saved"] and cal2["saved"]["version"] != ver
+    rep2 = client.get(f"/api/results/{ser}/{cal2['saved']['version']}").json()["report"]
+    assert rep2["meta"]["recapture_of"] == {"serial": ser, "version": ver, "redo": used[:2]}
+    names2 = set(rep2["images"]) | {x["name"] for x in rep2["removed"]}
+    assert not (set(used[:2]) & names2) and set(used[2:]) <= names2 | {x["name"] for x in rep2["removed"]}
+    assert client.get(f"/api/results/{ser}/{ver}/images").json()["items"] == shots["items"]   # 원래 결과는 그대로
     assert client.get("/api/results/../etc").status_code == 404
 
 

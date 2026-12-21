@@ -152,11 +152,32 @@ def load_pairs(folder: Path, board, rig) -> tuple[list, list, list, tuple, list]
     return cl, cr, names, size, skipped
 
 
+def offline_serials(rig, left: str | None = None, right: str | None = None) -> dict[str, str]:
+    """저장된 사진으로 계산할 때 결과에 적을 좌우 시리얼 (명령줄 값 > 리그 파일 값, 없으면 빈 문자열).
+
+    인자:
+        rig: 리그 설정.
+        left: --left-serial 값.
+        right: --right-serial 값.
+
+    반환:
+        {'left': 시리얼, 'right': 시리얼}.
+
+    예외:
+        SystemExit: 좌우 시리얼이 같을 때.
+    """
+    given = {"left": left, "right": right}
+    serials = {r: str(given[r] or rig.cameras[r].serial or "").strip() for r in ROLES}
+    if serials["left"] and serials["left"] == serials["right"]:
+        sys.exit("왼쪽과 오른쪽 시리얼이 같습니다.")
+    return serials
+
+
 def cmd_stereo_calib(args):
     """[stereo-calib] 폴더의 쌍으로 스테레오 캘리브레이션을 하고 합격 판정 후 결과를 새 버전으로 저장한다.
 
     인자:
-        args: 명령줄 인자 (--pairs, --rig, --left-result, --right-result, --no-save).
+        args: 명령줄 인자 (--pairs, --rig, --left-result, --right-result, --left-serial, --right-serial, --no-save).
     """
     from calib.stereo import run_stereo_calibration
     rig = load_rig(args.rig)
@@ -172,7 +193,10 @@ def cmd_stereo_calib(args):
     _print_report(rep)
     if args.no_save:
         return
-    serials = {r: rig.cameras[r].serial or "" for r in ROLES}
+    serials = offline_serials(rig, args.left_serial, args.right_serial)
+    if not all(serials.values()):
+        print("주의: 좌우 카메라 시리얼이 비어 있습니다. 결과는 저장하지만 3D 복원(MAVS)에서 좌우 순서를 확인할 수 없습니다.\n"
+              "      --left-serial / --right-serial 을 주거나 리그 파일에 시리얼을 적은 뒤 다시 계산하는 것을 권장합니다.")
     out = _save(rep, rig, board, serials, {"source_pairs": str(folder), "skipped": skipped,
                                            "mono_results": src})
     print(f"결과 저장: {out}")
@@ -393,7 +417,7 @@ def add_stereo_commands(sub) -> None:
     s.add_argument("--targets", help="대상 ID (쉼표로 구분)")
     s.add_argument("--notes", help="메모")
     s.add_argument("--projector", help="점 패턴 광원 모듈 이름")
-    s.add_argument("--calibration-version", help="기록할 스테레오 보정 버전 (기본: 사용할 버전 또는 가장 새 버전)")
+    s.add_argument("--calibration-version", help="기록할 스테레오 보정 버전 (기본: 사용할 버전, 없으면 합격한 가장 새 버전)")
     s.add_argument("--out", help="원본 쌍 최상위 폴더 (기본: data/mavs_data 또는 app.yaml 의 pairs_dir)")
     s.add_argument("--fake", action="store_true", help="카메라 없이 가상 리그 사용")
     s.add_argument("--yes", action="store_true", help="--pattern both 에서 OFF 전에 묻지 않음")
@@ -401,5 +425,7 @@ def add_stereo_commands(sub) -> None:
     s = sub.add_parser("stereo-calib", help="저장된 쌍으로 스테레오 캘리브레이션")
     common(s); mono(s)
     s.add_argument("--pairs", required=True, help="쌍 폴더 (이름_L.png / 이름_R.png)")
+    s.add_argument("--left-serial", help="왼쪽 카메라 시리얼 (기본: 리그 파일 값). 3D 복원에서 좌우 순서 확인에 쓴다")
+    s.add_argument("--right-serial", help="오른쪽 카메라 시리얼 (기본: 리그 파일 값)")
     s.add_argument("--no-save", action="store_true")
     s.set_defaults(fn=cmd_stereo_calib)

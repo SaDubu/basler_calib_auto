@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,7 @@ from core.profile import BoardSpec, CameraProfile
 from core.rig import FramePair, RigProfile
 from .guide import (POSES, GuideTarget, board_inside_image, board_outline_3d, make_target_pose,
                     transform_target)
+from .capture_policy import name_index, target_id_from_name
 from .patterns import detect_checkerboard
 from .pose import normal_from_rvec, yaw_pitch_from_normal
 from .stereo import StereoReport, align_right_corners, run_stereo_calibration, stereo_config
@@ -119,7 +121,69 @@ class StereoSession:
         self._cooldown_until = 0.0  # 연속 촬영 방지
         self.revision = 0  # 저장할 때마다 +1
         self._auto_calibrated_rev = -1  # 마지막 자동 계산 시점의 revision
+        self._next_idx = 1  # 다음 쌍 번호 (이어 찍기에서 가져온 쌍 이름과 겹치지 않게)
         self._advance()
+
+    # ------------------------------------------------------------------ 골라서 다시 찍기
+    def seed_from(self, prev_dir: str | Path, keep: list[str], redo: list[str]) -> dict:
+        """이전 촬영에서 고른 쌍만 다시 찍도록 세션을 준비한다 (모노 GuidedSession.seed_from 과 같은 방식).
+
+        keep 쌍은 이 세션 폴더로 복사하고 좌우 코너를 다시 검출해 그대로 쓴다. redo 쌍의 목표는 재촬영 대상으로,
+        나머지 목표는 건너뜀으로 둔다. 목표 번호가 같으려면 이전 촬영과 같은 리그 설정·작업 거리 범위여야 한다.
+
+        인자:
+            prev_dir: 이전 촬영 폴더 (이름_L.png / 이름_R.png, rejected/ 포함).
+            keep: 그대로 쓸 쌍 이름들.
+            redo: 다시 찍을 쌍 이름들.
+
+        반환:
+            {kept: [이름], redo_targets: [목표 id], failed: [검출 실패로 다시 찍게 된 이름]}.
+
+        예외:
+            ValueError: 다시 찍을 목표가 하나도 없을 때.
+        """
+        prev = Path(prev_dir)
+        by_id = {t.id: t for t in self.targets}
+        redo_ids: list[int] = []
+        failed: list[str] = []
+
+        def find(fname: str) -> Path | None:
+            """이전 폴더나 rejected/ 에서 파일을 찾는다."""
+            return next((p for p in (prev / fname, prev / "rejected" / fname) if p.is_file()), None)
+
+        for name in keep:
+            tid = target_id_from_name(name)
+            srcs = [find(f"{name}_{s}.png") for s in ("L", "R")]
+            imgs = [cv2.imread(str(p), cv2.IMREAD_UNCHANGED) if p else None for p in srcs]
+            dets = [detect_checkerboard(i, self.board, scale=0.5, accurate=True) if i is not None else None
+                    for i in imgs]
+            if any(d is None for d in dets):
+                failed.append(name)
+                if tid in by_id:
+                    redo_ids.append(tid)
+                continue
+            cr, flipped, d = align_right_corners(dets[1].corners, dets[0].corners, self.board, self.K["left"],
+                                                 self.K["right"], self.R0, self.T0)
+            for src, side in zip(srcs, ("L", "R")):
+                shutil.copy2(src, self.out_dir / f"{name}_{side}.png")
+            self.captures.append({"name": name, "target_id": tid, "left": f"{name}_L.png", "right": f"{name}_R.png",
+                                  "corners_l": dets[0].corners, "corners_r": cr, "dt_ms": None,
+                                  "flipped": flipped, "order_px": round(d, 1)})
+            if tid in by_id:
+                by_id[tid].done, by_id[tid].image_name = True, name
+        redo_ids += [tid for tid in map(target_id_from_name, redo) if tid in by_id]
+        if not redo_ids:
+            raise ValueError("다시 찍을 위치를 찾지 못했습니다 (가이드 촬영으로 찍은 쌍만 골라서 다시 찍을 수 있습니다).")
+        for t in self.targets:
+            if t.id in redo_ids:
+                t.done, t.recapture, t.skipped = False, True, False
+            elif not t.done:
+                t.skipped = True
+        self._next_idx = max([name_index(c["name"]) for c in self.captures] + [0]) + 1
+        self.revision += 1
+        self._advance()
+        self._save_progress()
+        return {"kept": [c["name"] for c in self.captures], "redo_targets": sorted(set(redo_ids)), "failed": failed}
 
     # ------------------------------------------------------------------ 목표
     def distances(self) -> list[float]:
@@ -374,7 +438,8 @@ class StereoSession:
         if d > ORDER_MAX_PX:
             log.warning("오른쪽 코너가 설계값 예측과 %.0f px 차이 납니다 (리그 설정 간격·각도 확인)", d)
         t = self.current
-        idx = len(self.captures) + 1
+        idx = max(self._next_idx, len(self.captures) + 1)
+        self._next_idx = idx + 1
         tag = f"t{t.id:02d}_{t.pose}" if t is not None else "manual"
         name = f"pair_{idx:03d}_{tag}"
         cv2.imwrite(str(self.out_dir / f"{name}_L.png"), pair.left)

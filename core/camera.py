@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 
+from .base import CameraBase
 from .errors import CameraError, CameraNotFoundError, CameraNotOpenError, GrabError
 from .profile import CameraProfile
 
@@ -67,8 +68,8 @@ def list_devices() -> list[dict[str, str]]:
     return out
 
 
-class Camera:
-    """pypylon 기반 카메라.
+class Camera(CameraBase):
+    """pypylon 기반 카메라 (CameraBase 상속).
 
     사용 예:
         prof = load_profile()
@@ -82,17 +83,9 @@ class Camera:
         인자:
             profile: 사용할 카메라 프로파일. camera.ip / camera.serial 로 열 카메라를 고른다.
         """
-        self.profile = profile  # 적용할 카메라 프로파일
+        super().__init__(profile)  # 프로파일, 최신 프레임 보관함, 스트림 표시, stream_error, incomplete_frames
         self._cam = None  # pylon InstantCamera (열리기 전에는 None)
-        self._stream_thread: threading.Thread | None = None  # 연속 취득 스레드 (스트림 중이 아니면 None)
-        self._stream_stop = threading.Event()  # 스트림 스레드 종료 신호
-        self._latest: np.ndarray | None = None  # 가장 최근 프레임
-        self._latest_id = 0  # 프레임 번호 (새 프레임마다 +1)
-        self._latest_recv_ns = 0  # 최신 프레임을 PC 가 받은 시각 (time.monotonic_ns, 스테레오 짝짓기용)
-        self._latest_cam_ts = 0  # 최신 프레임의 카메라 타임스탬프 (카메라 시계 tick, 참고용)
-        self._lock = threading.Lock()  # _latest / _latest_id 보호
         self._grab_lock = threading.Lock()  # 단일 촬영(GrabOne) 동시 호출 방지
-        self.stream_error: str | None = None  # 스트림이 멈춘 이유 (케이블/전원 끊김 등). 정상이면 None
         self._gain_raw_warned = False  # GainRaw 근사 변환 안내를 한 번만 남기기 위한 표시
         self._conv = None  # 컬러 변환기 (pylon ImageFormatConverter, 컬러 포맷일 때 처음 쓸 때 만든다)
 
@@ -156,23 +149,6 @@ class Camera:
                 log.warning("카메라 닫기 오류 (무시): %s", e)
             finally:
                 self._cam = None
-
-    def __enter__(self):
-        """with 문 시작: 카메라를 연다.
-
-        반환:
-            self (열린 카메라).
-        """
-        self.open()
-        return self
-
-    def __exit__(self, *exc):
-        """with 문 끝: 카메라를 닫는다.
-
-        인자:
-            *exc: with 블록에서 난 예외 정보 (쓰지 않음).
-        """
-        self.close()
 
     @property
     def is_open(self) -> bool:
@@ -317,6 +293,15 @@ class Camera:
             log.info("이 카메라는 GainRaw 만 있어 게인 %.1f dB 를 근사값 %d 로 적용합니다.", db, int(raw))
             self._gain_raw_warned = True
         self._set_first(["GainRaw"], raw)
+
+    def set_frame_rate(self, fps: float) -> None:
+        """프레임 속도(fps)를 설정한다. 프로파일 값보다 낮춰서 여러 대를 동시에 볼 때 대역폭·CPU 를 아낀다.
+
+        인자:
+            fps: 프레임 속도 (fps).
+        """
+        self._set_first(["AcquisitionFrameRateEnable"], True)
+        self._set_first(["AcquisitionFrameRateAbs", "AcquisitionFrameRate"], float(fps))
 
     def set_roi(self, x: int, y: int, w: int, h: int) -> None:
         """관심 영역(ROI)을 설정한다: 크기를 먼저 바꾸고 위치를 바꾼다.
@@ -492,6 +477,8 @@ class Camera:
                     return
                 try:
                     res = cam.RetrieveResult(2000, pylon.TimeoutHandling_Return)
+                    # Windows의 저해상도 시계와 영상 복사·색 변환 시간이 좌우 차이에 섞이지 않게 한다.
+                    recv_ns = time.perf_counter_ns()
                 except Exception as e:
                     errors += 1
                     if errors % 25 == 1:   # 같은 오류로 로그가 넘치지 않게 (약 5초에 한 번)
@@ -505,17 +492,13 @@ class Camera:
                     if res.GrabSucceeded():
                         fails = 0
                         img = self._to_array(res)
-                        recv_ns = time.monotonic_ns()
                         try:
                             cam_ts = int(res.TimeStamp)
                         except Exception:
                             cam_ts = 0
-                        with self._lock:
-                            self._latest = img
-                            self._latest_id += 1
-                            self._latest_recv_ns = recv_ns
-                            self._latest_cam_ts = cam_ts
+                        self._frames.put(img, recv_ns, cam_ts)
                     else:  # 불완전 프레임(GigE 패킷 손실 등)은 버린다
+                        self.incomplete_frames += 1
                         fails += 1
                         if fails % 10 == 1:
                             log.warning("불완전 프레임 버림: %s", res.GetErrorDescription())
@@ -527,34 +510,13 @@ class Camera:
 
     def stop_stream(self) -> None:
         """스트림 스레드를 멈추고 카메라 취득을 중지한다."""
-        if self._stream_thread is None:
+        if not self._join_stream_thread():
             return
-        self._stream_stop.set()
-        self._stream_thread.join(timeout=3)
-        self._stream_thread = None
         try:
             if self._cam is not None and self._cam.IsGrabbing():
                 self._cam.StopGrabbing()
         except Exception as e:  # 카메라가 이미 빠진 경우 등
             log.warning("StopGrabbing 오류 (무시): %s", e)
-
-    def latest_frame(self) -> tuple[int, np.ndarray | None]:
-        """(프레임 번호, 이미지). 아직 프레임이 없으면 (0, None).
-
-        반환:
-            (프레임 번호, 이미지). 아직 없으면 (0, None). 번호는 새 프레임마다 1씩 증가.
-        """
-        with self._lock:
-            return self._latest_id, self._latest
-
-    def latest_frame_meta(self) -> tuple[int, np.ndarray | None, int, int]:
-        """최신 프레임과 그 시각 정보 (스테레오 짝짓기용).
-
-        반환:
-            (프레임 번호, 이미지, PC 수신 시각 ns(time.monotonic_ns), 카메라 타임스탬프 tick). 아직 없으면 (0, None, 0, 0).
-        """
-        with self._lock:
-            return self._latest_id, self._latest, self._latest_recv_ns, self._latest_cam_ts
 
     # ------------------------------------------------------------------ 트리거 (스테레오 동기화)
     def set_free_run(self) -> None:
@@ -615,24 +577,3 @@ class Camera:
         self._set_first(["ActionDeviceKey"], int(device_key))
         self._set_first(["ActionGroupKey"], int(group_key))
         self._set_first(["ActionGroupMask"], int(group_mask))
-
-    def _wait_new_frame(self, timeout_ms: int) -> np.ndarray:
-        """스트림 중에 새 프레임이 들어올 때까지 기다려서 돌려준다 (타임아웃 시 GrabError).
-
-        인자:
-            timeout_ms: 최대 대기 시간 (ms).
-
-        반환:
-            새 프레임 이미지.
-
-        예외:
-            GrabError: 시간 안에 새 프레임이 없을 때.
-        """
-        start_id, _ = self.latest_frame()
-        t_end = time.monotonic() + timeout_ms / 1000
-        while time.monotonic() < t_end:
-            fid, img = self.latest_frame()
-            if fid != start_id and img is not None:
-                return img
-            time.sleep(0.005)
-        raise GrabError("스트림에서 새 프레임을 받지 못했습니다 (타임아웃)")

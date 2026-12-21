@@ -320,6 +320,42 @@ def cmd_serve(args):
         auto_connect=bool(srv.get("auto_connect", True)) and not args.no_connect)
 
 
+def cmd_user(args):
+    """[user] 웹 로그인 사용자를 추가·삭제·조회한다 (data/users.json, 비밀번호는 해시만 저장).
+
+    인자:
+        args: argparse 로 해석한 명령줄 인자 (action, name, --role).
+
+    사용 예:
+        python -m app.cli user add kim --role worker
+        python -m app.cli user list
+        python -m app.cli user remove kim
+    """
+    import getpass
+    from app.auth import AuthError, UserStore
+    store = UserStore(data_dir() / "users.json")
+    if args.action == "list":
+        users = store.list()
+        if not users:
+            print("사용자가 없습니다.")
+        for u in users:
+            print(f"{u['name']}\t{u['role']}")
+        return
+    if not args.name:
+        sys.exit("사용자 이름을 적어 주세요.")
+    if args.action == "remove":
+        print("삭제했습니다." if store.remove(args.name) else "그런 사용자가 없습니다.")
+        return
+    pw = getpass.getpass("비밀번호 (8자 이상): ")
+    if pw != getpass.getpass("비밀번호 확인: "):
+        sys.exit("두 비밀번호가 다릅니다.")
+    try:
+        store.add(args.name, pw, args.role)
+    except AuthError as e:
+        sys.exit(str(e))
+    print(f"저장했습니다: {args.name} ({args.role}). 이미 있던 이름이면 비밀번호·역할을 바꿨습니다.")
+
+
 def main(argv=None):
     """명령줄 인자를 해석해서 해당 cmd_* 함수를 실행한다 (프로그램 진입점).
 
@@ -366,6 +402,12 @@ def main(argv=None):
     s.add_argument("--port", type=int, help="기본: app.yaml server.port")
     s.add_argument("--no-connect", action="store_true", help="시작할 때 카메라에 자동 연결하지 않음")
     s.set_defaults(fn=cmd_serve)
+    s = sub.add_parser("user", help="웹 로그인 사용자 관리")
+    s.add_argument("action", choices=["add", "list", "remove"])
+    s.add_argument("name", nargs="?")
+    s.add_argument("--role", default="worker", choices=["worker", "reviewer", "admin"],
+                   help="worker=작업자, reviewer=검수자, admin=관리자")
+    s.set_defaults(fn=cmd_user)
     from app.stereo_cli import add_stereo_commands
     add_stereo_commands(sub)
     args = ap.parse_args(argv)

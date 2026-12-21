@@ -128,12 +128,19 @@
       }
     }
     const mode = rig.info?.sync_mode;
-    const modeName = { hardware: "하드웨어", action: "GigE 액션", software: "소프트웨어", fake: "시뮬레이션" }[mode];
+    const counts = (v) => v ? `${v.left} / ${v.right}` : "—";
+    const delta = (v) => v == null ? "—" : fmt(v, 2);
+    const modeName = { hardware: "하드웨어", action: "GigE 액션", software: "자유 실행", software_trigger: "좌우 SW 트리거", fake: "시뮬레이션" }[mode];
     const items = [
       ["왼쪽 시리얼", serials.left || "—"], ["오른쪽 시리얼", serials.right || "—"],
-      ["동기 방식", modeName || "—"], ["짝 수 / 버림", rig.pairing ? `${rig.pairing.pairs} / ${rig.pairing.rejected}` : "—"],
-      ["시각 차 / 허용", rig.pairing ? `${fmt(rig.dt_ms, 2)} / ${fmt(rig.pairing.max_dt_ms, 1)} ms` : "—"],
+      ["동기 방식", modeName || "—"], ["성공 쌍 / 제외 장", rig.pairing ? `${rig.pairing.pairs} / ${rig.pairing.rejected}` : "—"],
+      ["수신 장수 (좌/우)", counts(rig.frame_counts)],
+      ["취득 실패 (좌/우)", counts(rig.stream?.incomplete)],
+      ["최근 성공 / 허용", rig.pairing ? `${delta(rig.dt_ms)} / ${fmt(rig.pairing.max_dt_ms, 1)} ms` : "—"],
     ];
+    if (rig.last_rejected_dt_ms != null) {
+      items.push(["최근 제외 시각 차", delta(rig.last_rejected_dt_ms) + " ms"]);
+    }
     const info = $("#stereoRigInfo");
     const markup = items.map(([label, value]) => `<dt>${label}</dt><dd>${esc(value)}</dd>`).join("");
     if (info.innerHTML !== markup) info.innerHTML = markup;
@@ -144,7 +151,7 @@
     const notes = [];
     if (rig.error) notes.push(rig.error);
     if (rig.connected && state?.state === "idle" && mode !== "fake") notes.push("왼쪽 렌즈를 잠시 가려 화면의 좌우가 맞는지 확인하세요.");
-    if (rig.connected && mode === "software") notes.push("체커보드가 정지한 상태에서만 촬영하세요.");
+    if (rig.connected && ["software", "software_trigger"].includes(mode)) notes.push("체커보드가 정지한 상태에서만 촬영하세요.");
     setText("#stereoConnectionNote", notes.join(" "));
   }
 
@@ -395,9 +402,11 @@
       <h3>쌍별 재투영 오차 (좌우 중 큰 값)</h3>
       <div class="chart">${errorChart(maxPerPair, threshold, removed, "사진 쌍", "쌍")}</div>
       <div class="stereo-matrices">${matrices}</div>
-      <h3>내부 파라미터 출처</h3><div class="kv stereo-info">${sources}</div>`;
+      <h3>내부 파라미터 출처</h3><div class="kv stereo-info">${sources}</div>
+      <div id="stereoResultShots"></div>`;
     liveResult = { rig, base };
     $("#stereoRectify").onclick = toggleRectification;
+    renderCapturedImages($("#stereoResultShots"), base + "/images", base + "/images", true, base + "/recapture", "stereo");
   }
 
   // 정렬 영상을 열거나 닫는다. 연결된 리그가 달라지면 서버가 스트림을 끝낸다.
