@@ -30,3 +30,6 @@ gige:
   packet_size: 1500          # GevSCPSPacketSize (bytes). 점보 프레임을 켜면 8192~9000 권장
   inter_packet_delay: 0      # GevSCPD (ticks). 프레임이 깨지면 값을 올린다
   heartbeat_timeout_ms: 3000 # 디버깅 중 끊김 방지용 하트비트 타임아웃
+  frame_retention_ms: 1000   # 한 프레임을 다 받기까지 기다리는 시간. 패킷 간 지연을 크게 주면 200(기본) 으론 모든 프레임이 실패한다
+  # 이 PC 의 카메라용 USB 랜(이더넷 2, Realtek RTL8153 기본 드라이버)은 점보 프레임을 지원하지 않는다: packet_size 는 1500 유지
+  # 여러 대를 멀티 뷰로 열 때의 패킷 간 지연·fps 는 config/app.yaml 의 multiview 표가 정한다

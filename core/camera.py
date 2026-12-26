@@ -183,8 +183,12 @@ class Camera(CameraBase):
             노드 객체 또는 None.
         """
         cam = self._require()
+        _, genicam = _pylon()
         try:
             node = cam.GetNodeMap().GetNode(name)
+            # pypylon 26 부터는 없는 노드도 None 대신 PlaceholderParameter 를 돌려주므로 사용 가능 여부로 거른다
+            if node is None or not genicam.IsAvailable(node):
+                return None
         except Exception:
             return None
         return node
@@ -260,6 +264,22 @@ class Camera(CameraBase):
                 hb.SetValue(int(g.heartbeat_timeout_ms))
         except Exception:
             pass
+        try:
+            fr = self._require().GetStreamGrabberNodeMap().GetNode("FrameRetention")
+            if fr is not None:
+                fr.SetValue(int(g.frame_retention_ms))
+        except Exception:
+            pass
+
+    def set_inter_packet_delay(self, ticks: int) -> None:
+        """GigE 패킷 간 지연(GevSCPD, 틱)을 바꾼다. 스트림을 멈춘 상태에서 부른다.
+
+        인자:
+            ticks: 패킷 간 지연 (acA 는 1 틱 = 8 ns).
+        """
+        self._set_first(["GevSCPD"], int(ticks))
+        if self.profile is not None:
+            self.profile.gige.inter_packet_delay = int(ticks)
 
     def set_exposure(self, us: float) -> None:
         """노출 시간(µs)을 설정한다.

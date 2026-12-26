@@ -243,6 +243,14 @@ class CameraBase(ABC):
             fps: 프레임 속도 (fps).
         """
 
+    def set_inter_packet_delay(self, ticks: int) -> None:  # noqa: B027 (GigE 가 아닌 카메라는 할 일이 없다)
+        """GigE 패킷 간 지연(GevSCPD)을 바꾼다. 여러 대가 한 네트워크 카드를 나눠 쓸 때 전송 속도를 나눈다.
+        GigE 가 아닌 카메라(가상 카메라 등)는 아무것도 하지 않는다.
+
+        인자:
+            ticks: 패킷 간 지연 (카메라 틱, acA 는 1 틱 = 8 ns).
+        """
+
     @abstractmethod
     def info(self) -> dict[str, Any]:
         """카메라 정보 (모델, 시리얼, IP, 해상도 등).

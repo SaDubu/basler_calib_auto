@@ -1,4 +1,4 @@
-"""멀티 뷰(카메라 최대 8대 격자) 검증: 칸 배치, 카메라 묶음, 모드 전환, 웹 API (가상 카메라)."""
+﻿"""멀티 뷰(카메라 최대 8대 격자) 검증: 칸 배치, 카메라 묶음, 모드 전환, 웹 API (가상 카메라)."""
 import time
 
 import cv2
@@ -110,6 +110,45 @@ def test_multicamera_limits_and_partial_failure():
         group.close()
 
 
+def test_value_for_count_table():
+    """카메라 수에 맞는 GigE 패킷 간 지연을 고르고, 없으면 더 작은 수의 값을 쓴다."""
+    from core.multi import value_for_count
+    table = {"1": 0, "2": 1500, 4: 4500}
+    assert value_for_count(None, 4) is None
+    assert value_for_count(table, 1) == 0
+    assert value_for_count(table, 3) == 1500
+    assert value_for_count(table, 8) == 4500
+    assert value_for_count({2: 1500}, 1) is None
+
+
+def test_multicamera_applies_value_for_count(monkeypatch):
+    """묶음 카메라 수에 맞는 패킷 간 지연이 열리는 모든 칸에 걸린다.
+
+    인자:
+        monkeypatch: 테스트 동안만 함수·설정을 바꾸는 도구 (pytest).
+    """
+    applied: list[int] = []
+    monkeypatch.setattr(FakeCamera, "set_inter_packet_delay", lambda self, t: applied.append(t), raising=False)
+    group = MultiCamera(practice_devices(4), inter_packet_delay={1: 0, 2: 1500, 4: 4500})
+    try:
+        group.open()
+        assert group.shared_delay == 4500
+        assert applied == [4500] * 4
+    finally:
+        group.close()
+
+
+def test_multiview_fps_limit_by_count():
+    """카메라 수별 프레임 속도 상한과 max_fps 중 작은 값을 쓴다."""
+    svc = MultiViewService(fake=True, max_fps=10)
+    svc.max_fps_by_count = {1: 14, 2: 10, 4: 5}
+    assert svc.fps_limit_for(1) == 10
+    assert svc.fps_limit_for(4) == 5
+    assert svc.fps_limit_for(8) == 5
+    svc.max_fps, svc.max_fps_by_count = None, None
+    assert svc.fps_limit_for(4) is None
+
+
 def test_multicamera_all_fail_raises():
     """한 대도 못 열면 이유를 모아 예외."""
     dev = dict(practice_devices(1)[0], profile="없는프로파일")
@@ -119,7 +158,14 @@ def test_multicamera_all_fail_raises():
 
 @pytest.fixture
 def multi_client(tmp_path):
-    """가상 카메라 모드 웹 앱 (모노는 자동 연결하지 않음, 멀티 뷰는 빠르게)."""
+    """가상 카메라 모드 웹 앱 (모노는 자동 연결하지 않음, 멀티 뷰는 빠르게).
+
+    인자:
+        tmp_path: 데이터를 저장할 임시 폴더 (pytest).
+
+    반환:
+        (TestClient, MultiViewService) 를 내놓고, 테스트가 끝나면 서버를 닫는다 (yield).
+    """
     mono = CalibService(fake=True, data_root=tmp_path, auto_connect=False)
     multi = MultiViewService(fake=True, stream_width=640, max_fps=5, preview_fps=20)
     with TestClient(create_app(mono, multiview_service=multi)) as client:
@@ -147,7 +193,11 @@ def wait_multi(client, predicate, seconds=20):
 
 
 def test_multiview_web_flow(multi_client):
-    """3대 → 4칸 격자, 스트림, 칸 설정, 배치 바꾸기, 스냅샷, 연결 끊기."""
+    """3대 → 4칸 격자, 스트림, 칸 설정, 배치 바꾸기, 스냅샷, 연결 끊기.
+
+    인자:
+        multi_client: (TestClient, MultiViewService).
+    """
     client, multi = multi_client
     assert 'data-tab="multi"' in client.get("/").text
     devs = client.get("/api/multi/devices").json()
@@ -203,7 +253,11 @@ def test_multiview_web_flow(multi_client):
 
 
 def test_multiview_mode_switch(multi_client):
-    """모노와 멀티 뷰가 카메라를 동시에 쥐지 않도록 확인(409) 후 전환하는지."""
+    """모노와 멀티 뷰가 카메라를 동시에 쥐지 않도록 확인(409) 후 전환하는지.
+
+    인자:
+        multi_client: (TestClient, MultiViewService).
+    """
     client, multi = multi_client
     mono_dev = client.get("/api/camera/devices").json()["devices"][0]["id"]
     assert client.post("/api/camera/connect", json={"device_id": mono_dev}).status_code == 200
@@ -259,7 +313,11 @@ def test_multicamera_per_slot_run_control():
 
 
 def test_multiview_run_api_and_autosave(tmp_path):
-    """웹 API 로 칸별 실행 방식·실행/정지·한 장 찍기, 찍힐 때마다 데이터셋에 자동 저장."""
+    """웹 API 로 칸별 실행 방식·실행/정지·한 장 찍기, 찍힐 때마다 데이터셋에 자동 저장.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     from app.annotate_service import AnnotationService
     mono = CalibService(fake=True, data_root=tmp_path, auto_connect=False)
     multi = MultiViewService(fake=True, stream_width=640, max_fps=5, preview_fps=20)
@@ -320,7 +378,13 @@ def test_run_modes_strategy():
         allows_autosave = False
 
         def apply(self, cam, settings, fps_caps):
-            """소프트웨어 트리거."""
+            """소프트웨어 트리거.
+
+            인자:
+                cam: 설정을 적용할 카메라.
+                settings: 칸의 실행 방식 값 (쓰지 않는다).
+                fps_caps: 프레임 속도 상한 목록 (쓰지 않는다).
+            """
             cam.set_trigger("Software")
 
     try:

@@ -107,6 +107,7 @@
     $("#multiGrid").disabled = s.focus === null || s.focus === undefined;
     $("#multiPerf").textContent = s.connected
       ? `${s.cells}칸 (${s.cols}x${s.rows}) · 화면 ${s.display_fps} fps · 카메라 상한 ${s.max_fps ?? "없음"} fps`
+        + (s.inter_packet_delay != null ? ` · 패킷 간 지연 ${s.inter_packet_delay}` : "")
       : (s.error || "");
     $("#multiSlots").innerHTML = s.slots.map((sl) =>
       `<tr data-i="${sl.index}" class="${sl.index === s.selected ? "sel" : ""}"><td>${sl.index + 1}</td>` +
@@ -290,6 +291,7 @@
   $("#multiApply").onclick = () => {
     if (state?.selected === null || state?.selected === undefined) return;
     // 입력 칸 값을 숫자로 (비었거나 숫자가 아니면 null)
+    //   q: 입력 칸의 CSS 선택자 → 반환: 숫자 또는 null
     const num = (q) => { const v = parseFloat($(q).value); return Number.isFinite(v) ? v : null; };
     slotKey = "";
     command(`/cameras/${state.selected}`, { exposure_us: num("#multiExposure"), gain_db: num("#multiGain") },
@@ -305,6 +307,7 @@
   $("#multiRunApply").onclick = () => {
     if (sel() === null) return;
     // 입력 칸 값을 숫자로 (비었거나 숫자가 아니면 null)
+    //   q: 입력 칸의 CSS 선택자 → 반환: 숫자 또는 null
     const num = (q) => { const v = parseFloat($(q).value); return Number.isFinite(v) ? v : null; };
     const mode = $("#multiMode").value;
     const allowsAutosave = !!(state.run_modes[mode] || {}).allows_autosave;

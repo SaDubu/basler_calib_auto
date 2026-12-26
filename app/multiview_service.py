@@ -30,6 +30,7 @@ import numpy as np
 from calib.guide import generate_targets
 from core import (CONFIG_DIR, MAX_CAMERAS, RUN_MODE_TYPES, TRIGGER_LINES, CameraError, CameraSlot, MultiCamera,
                   ProfileError, RunStatus, discover_cameras, list_profiles, load_app_config, load_board)
+from core.multi import value_for_count
 from .autosave import AutoSaver
 from .grid import GAP, GRID_SIZES, GridComposer, TileLabel, grid_cells, grid_layout
 from .service import ServiceError
@@ -66,6 +67,10 @@ class MultiViewService:
         mf = cfg["max_fps"] if max_fps is None else max_fps
         self.max_fps = float(mf) if mf else None  # 카메라별 프레임 속도 상한 (None = 프로파일 값 그대로)
         self.preview_fps = max(1.0, float(preview_fps or cfg["preview_fps"]))  # 화면 갱신 속도 상한
+        # {카메라 수: GigE 패킷 간 지연(틱)}. 여러 대가 한 네트워크 카드를 나눠 쓸 때 패킷 손실을 막는다
+        self.inter_packet_delay: dict[int, int] | None = cfg.get("inter_packet_delay") or None
+        # {카메라 수: 프레임 속도 상한}. 여러 대가 나눠 쓰는 대역폭에 맞춰 max_fps 보다 더 낮출 때 쓴다
+        self.max_fps_by_count: dict[int, int] | None = cfg.get("max_fps_by_count") or None
         self.pub: FramePublisher[None] = FramePublisher(jpeg_quality)  # 화면 JPEG 공개
         self.composer = GridComposer(self.stream_width)  # 격자 합성기
 
@@ -158,6 +163,18 @@ class MultiViewService:
 
         return {"board": self._board, "seed": index, "pose_provider": pose, "reuse_same_pose": True}
 
+    def fps_limit_for(self, count: int) -> float | None:
+        """카메라 수에 맞는 프레임 속도 상한: max_fps 와 max_fps_by_count 표 값 중 작은 값.
+
+        인자:
+            count: 여는 카메라 수.
+
+        반환:
+            상한 (fps). 둘 다 없으면 None (프로파일 값 그대로).
+        """
+        limits = [v for v in (self.max_fps, value_for_count(self.max_fps_by_count, count)) if v]
+        return float(min(limits)) if limits else None
+
     def connect(self, device_ids: list[str], profiles: dict[str, str] | None = None) -> dict:
         """고른 카메라들(최대 8대)을 연다. 이미 열린 묶음이 있으면 닫고 새로 연다.
 
@@ -187,8 +204,10 @@ class MultiViewService:
         with self._lock:
             self._close_group()
             try:
-                group = MultiCamera([known[i] for i in ids], config_dir=self.config_dir, max_fps=self.max_fps,
-                                    profiles=profiles, fake_kwargs_for=self._fake_kwargs)
+                group = MultiCamera([known[i] for i in ids], config_dir=self.config_dir,
+                                    max_fps=self.fps_limit_for(len(ids)),
+                                    profiles=profiles, fake_kwargs_for=self._fake_kwargs,
+                                    inter_packet_delay=self.inter_packet_delay)
                 self.group = group   # 가상 카메라 자세 계산이 group 을 참조하므로 먼저 둔다
                 group.open()
                 group.start_stream()
@@ -690,7 +709,7 @@ class MultiViewService:
 
         반환:
             {connected, fake, max_cameras, grid_sizes, layout, cells, cols, rows, focus, selected,
-             max_fps, preview_fps, display_fps, error, slots: [...], profiles: [...], run_modes, trigger_lines,
+             max_fps, inter_packet_delay, preview_fps, display_fps, error, slots: [...], profiles: [...], run_modes, trigger_lines,
              tiles: [{index, x, y, w, h}]}.
         """
         with self._lock:
@@ -711,7 +730,10 @@ class MultiViewService:
             return {
                 "connected": group is not None, "fake": self.fake, "max_cameras": MAX_CAMERAS,
                 "grid_sizes": list(GRID_SIZES), "layout": self.layout, "cells": cells, "cols": cols, "rows": rows,
-                "focus": self.focus, "selected": self.selected, "max_fps": self.max_fps,
+                "focus": self.focus, "selected": self.selected,
+                # 연결 중이면 카메라 수에 맞춰 실제로 건 상한·패킷 간 지연, 아니면 설정값
+                "max_fps": group.max_fps if group else self.max_fps,
+                "inter_packet_delay": group.shared_delay if group else None,
                 "preview_fps": self.preview_fps, "display_fps": round(self.pub.fps, 1), "error": self.error,
                 "slots": slots, "profiles": list_profiles(self.config_dir),
                 "run_modes": {k: m.to_dict() for k, m in RUN_MODE_TYPES.items()}, "trigger_lines": list(TRIGGER_LINES), "tiles": self._tiles(cells, n),

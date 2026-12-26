@@ -1,4 +1,4 @@
-"""멀티 카메라 뷰: 최대 8대 카메라를 동시에 열어 각자 최신 프레임을 받는다.
+﻿"""멀티 카메라 뷰: 최대 8대 카메라를 동시에 열어 각자 최신 프레임을 받는다.
 
 카메라마다 기존 Camera / FakeCamera 를 그대로 쓰고(스트림 스레드, 프로파일 설정 동일),
 CameraGroup 을 상속해서 닫기·스트림·끊김 확인은 스테레오와 같은 코드를 쓴다.
@@ -204,12 +204,32 @@ class CameraSlot:
         }
 
 
+def value_for_count(table: dict[int, Any] | None, count: int) -> int | None:
+    """카메라 수별 표에서 값을 고른다 (GigE 패킷 간 지연 틱 등, 정수로 돌려준다).
+
+    인자:
+        table: {카메라 수: 값}. 키는 문자열이어도 된다 (YAML).
+        count: 묶음의 카메라 수.
+
+    반환:
+        그 수의 값, 없으면 그보다 작은 가장 큰 수의 값. 표가 비었거나 맞는 키가 없으면 None.
+    """
+    if not table:
+        return None
+    keys = sorted(int(k) for k in table if int(k) <= count)
+    if not keys:
+        return None
+    values = {int(k): int(v) for k, v in table.items()}
+    return values[keys[-1]]
+
+
 class MultiCamera(CameraGroup):
     """카메라 최대 8대 묶음. 카메라마다 자기 프로파일(노출·게인·포맷)을 그대로 쓴다."""
 
     def __init__(self, devices: list[dict[str, Any]], config_dir: Path = CONFIG_DIR,
                  max_fps: float | None = None, profiles: dict[str, str] | None = None,
-                 fake_kwargs_for: Callable[[int, dict], dict] | None = None):
+                 fake_kwargs_for: Callable[[int, dict], dict] | None = None,
+                 inter_packet_delay: dict[int, int] | None = None):
         """열 장치 목록을 슬롯으로 만든다 (열기는 open()).
 
         인자:
@@ -218,6 +238,9 @@ class MultiCamera(CameraGroup):
             max_fps: 카메라 프레임 속도 상한 (None 이면 프로파일 값 그대로).
             profiles: {장치 ID: 프로파일 이름} 강제 지정 (없으면 장치에 맞는 것 자동 선택).
             fake_kwargs_for: 가상 카메라일 때 FakeCamera 에 넘길 인자를 만드는 함수 (슬롯 번호, 장치) → dict.
+            inter_packet_delay: {카메라 수: GigE 패킷 간 지연(틱)}. 묶음의 카메라 수에 맞는 값을 모든 칸에 건다
+                (그 수가 없으면 그보다 작은 가장 큰 수의 값). None 이면 프로파일 값 그대로.
+                한 네트워크 카드를 여러 대가 나눠 쓸 때 전송이 겹쳐 프레임이 깨지는 것을 막는다.
 
         예외:
             CameraError: 장치가 없거나 MAX_CAMERAS 보다 많거나 같은 장치가 두 번 들어 있을 때.
@@ -233,6 +256,7 @@ class MultiCamera(CameraGroup):
         self.config_dir = Path(config_dir)  # 설정 폴더
         self.max_fps = max_fps  # 프레임 속도 상한 (fps)
         self.fake_kwargs_for = fake_kwargs_for  # 가상 카메라 인자 생성 함수
+        self.shared_delay = value_for_count(inter_packet_delay, len(devices))  # 칸마다 걸 GevSCPD (None = 프로파일)
         self._streaming = False  # start_stream() 했는지 (다시 연 칸도 바로 스트림을 시작하기 위해)
         self.scheduler = SlotScheduler()  # 칸별 실행 상태, 시작 지연, 자동 트리거
         profiles = profiles or {}
@@ -276,6 +300,8 @@ class MultiCamera(CameraGroup):
             cam, prof = open_device(slot.device, profile=prof, config_dir=self.config_dir, **kwargs)
             cam.profile = prof = copy.deepcopy(prof)   # 칸마다 자기 프로파일 복사본 (노출·게인을 따로 바꿈)
             cam.open()
+            if self.shared_delay is not None:
+                cam.set_inter_packet_delay(self.shared_delay)
             slot.max_fps = float(prof.acquisition.frame_rate)
             if self.max_fps and prof.acquisition.frame_rate > self.max_fps:
                 prof.acquisition.frame_rate = float(self.max_fps)

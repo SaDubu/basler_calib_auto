@@ -73,10 +73,13 @@ class AcquisitionSection:
 
 @dataclass
 class GigESection:
-    """프로파일 [gige]: 패킷 크기, 패킷 간 지연, 하트비트 타임아웃."""
+    """프로파일 [gige]: 패킷 크기, 패킷 간 지연, 하트비트 타임아웃, 프레임 보관 시간."""
     packet_size: int = 1500  # GevSCPSPacketSize (점보 프레임이면 9000)
     inter_packet_delay: int = 0  # GevSCPD (패킷 손실 시 올림)
     heartbeat_timeout_ms: int = 3000  # 연결 끊김 판정 시간 (ms)
+    # 스트림 그래버 FrameRetention (ms): 한 프레임을 다 받기까지 기다리는 시간. 패킷 간 지연을 크게 주면
+    # 한 프레임 전송에 200 ms(pylon 기본값) 넘게 걸려 모든 프레임이 실패로 처리되므로 넉넉히 둔다
+    frame_retention_ms: int = 1000
 
 
 @dataclass
