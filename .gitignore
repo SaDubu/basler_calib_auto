@@ -10,3 +10,6 @@ docker-compose.yml
 .dockerignore
 docs/WORK_REPORT_2026-12-14.md
 docs/DESIGN_DECISIONS.md
+
+# 문서 폴더는 로컬에만 보관 (저장소에 올리지 않음)
+/docs/
