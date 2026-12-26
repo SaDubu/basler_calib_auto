@@ -21,7 +21,11 @@ TRUE_DIST = np.array([-0.12, 0.08, 0.0005, -0.0003, 0.0])
 
 @pytest.fixture(scope="module")
 def setup():
-    """테스트용 프로파일·보드·기준값을 읽는다."""
+    """테스트용 프로파일·보드·기준값을 읽는다.
+
+    반환:
+        (프로파일, 보드, 주점을 조금 옮긴 정답 카메라 행렬 K).
+    """
     prof = load_profile()
     board = load_board()
     K = prof.approx_camera_matrix()
@@ -32,7 +36,14 @@ def setup():
 
 @pytest.fixture(scope="module")
 def dataset(setup):
-    """알고 있는 K/왜곡으로 만든 합성 사진들의 코너 데이터 (일부는 이상치)."""
+    """알고 있는 K/왜곡으로 만든 합성 사진들의 코너 데이터 (일부는 이상치).
+
+    인자:
+        setup: (프로파일, 보드, 정답 K).
+
+    반환:
+        (사진별 보드 3D 좌표, 사진별 검출 코너, 사진 이름) 목록 3개. 각각 18장.
+    """
     prof, board, K = setup
     rng = np.random.default_rng(7)
     obj, img, names = [], [], []
@@ -48,7 +59,11 @@ def dataset(setup):
 
 
 def test_profile_loads(setup):
-    """기본 프로파일과 근사 카메라 행렬이 정상인지."""
+    """기본 프로파일과 근사 카메라 행렬이 정상인지.
+
+    인자:
+        setup: (프로파일, 보드, 정답 K).
+    """
     prof, board, _ = setup
     assert prof.image_size == (2592, 1944)
     assert prof.lens.focal_length_mm == 12.0
@@ -57,7 +72,11 @@ def test_profile_loads(setup):
 
 
 def test_profile_validation(tmp_path):
-    """범위를 벗어나거나 모르는 항목이 있는 프로파일을 거부하는지."""
+    """범위를 벗어나거나 모르는 항목이 있는 프로파일을 거부하는지.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     (tmp_path / "cameras").mkdir()
     bad = {"sensor": {"width": 100, "height": 100, "pixel_size_um": 2.2},
            "acquisition": {"exposure_us": 1}}
@@ -70,7 +89,11 @@ def test_profile_validation(tmp_path):
 
 
 def test_fake_camera_grab_and_detect(setup):
-    """가짜 카메라 사진에서 체커보드가 검출되는지."""
+    """가짜 카메라 사진에서 체커보드가 검출되는지.
+
+    인자:
+        setup: (프로파일, 보드, 정답 K).
+    """
     prof, board, _ = setup
     with FakeCamera(prof, board=board, seed=3) as cam:
         img = cam.grab()
@@ -79,7 +102,12 @@ def test_fake_camera_grab_and_detect(setup):
 
 
 def test_calibration_recovers_intrinsics(setup, dataset):
-    """합성 데이터로 캘리브레이션하면 원래 K/왜곡이 복원되는지."""
+    """합성 데이터로 캘리브레이션하면 원래 K/왜곡이 복원되는지.
+
+    인자:
+        setup: (프로파일, 보드, 정답 K).
+        dataset: (보드 3D 좌표, 검출 코너, 사진 이름) 목록.
+    """
     prof, _, K = setup
     obj, img, names = dataset
     res = calibrate(obj, img, prof.image_size, names)
@@ -90,7 +118,12 @@ def test_calibration_recovers_intrinsics(setup, dataset):
 
 
 def test_outlier_removal(setup, dataset):
-    """이상치 사진이 자동으로 제거되는지."""
+    """이상치 사진이 자동으로 제거되는지.
+
+    인자:
+        setup: (프로파일, 보드, 정답 K).
+        dataset: (보드 3D 좌표, 검출 코너, 사진 이름) 목록.
+    """
     prof, _, _ = setup
     obj, img, names = dataset
     img = [c.copy() for c in img]
@@ -103,7 +136,12 @@ def test_outlier_removal(setup, dataset):
 
 
 def test_min_images_respected(setup, dataset):
-    """최소 장수 아래로는 사진을 빼지 않는지."""
+    """최소 장수 아래로는 사진을 빼지 않는지.
+
+    인자:
+        setup: (프로파일, 보드, 정답 K).
+        dataset: (보드 3D 좌표, 검출 코너, 사진 이름) 목록.
+    """
     prof, _, _ = setup
     obj, img, names = dataset
     img = [c + np.random.default_rng(i).normal(0, 2.0, c.shape).astype(np.float32) if i < 4 else c
@@ -114,7 +152,13 @@ def test_min_images_respected(setup, dataset):
 
 
 def test_result_save_is_versioned_and_tamper_evident(setup, dataset, tmp_path):
-    """결과가 버전별로 저장되고, 파일을 고치면 불러올 때 감지되는지."""
+    """결과가 버전별로 저장되고, 파일을 고치면 불러올 때 감지되는지.
+
+    인자:
+        setup: (프로파일, 보드, 정답 K).
+        dataset: (보드 3D 좌표, 검출 코너, 사진 이름) 목록.
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     prof, _, _ = setup
     obj, img, names = dataset
     res = calibrate(obj, img, prof.image_size, names)
@@ -132,7 +176,12 @@ def test_result_save_is_versioned_and_tamper_evident(setup, dataset, tmp_path):
 
 
 def test_board_pdf(setup, tmp_path):
-    """체커보드 PDF 가 만들어지는지."""
+    """체커보드 PDF 가 만들어지는지.
+
+    인자:
+        setup: (프로파일, 보드, 정답 K).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     _, board, _ = setup
     out = make_board_pdf(board, tmp_path / "b.pdf")
     data = out.read_bytes()

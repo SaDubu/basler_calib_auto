@@ -8,7 +8,11 @@ from app.session_controller import SessionController
 
 
 def test_service_delegates_session_to_controller(tmp_path):
-    """세션 시작·중지·상태가 SessionController 에 들어가고, 예전 이름(svc.session_state 등)으로도 읽고 쓸 수 있다."""
+    """세션 시작·중지·상태가 SessionController 에 들어가고, 예전 이름(svc.session_state 등)으로도 읽고 쓸 수 있다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     assert ServiceError is ErrService and ConflictError is ErrConflict   # 예전 import 경로 유지
     svc = CalibService(fake=True, data_root=tmp_path, auto_connect=True)
     svc.start()

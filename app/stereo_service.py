@@ -81,7 +81,18 @@ class StereoService:
     def __init__(self, fake: bool = False, board_name: str | None = None,
                  data_root: str | Path | None = None, config_dir: Path = CONFIG_DIR,
                  pairs_root: str | Path | None = None, stream_width: int = 1100, jpeg_quality: int = 80, fake_speed: float = 0.55):
-        """보드와 기준값을 읽는다. 리그는 사용자가 연결할 때만 연다."""
+        """보드와 기준값을 읽는다. 리그는 사용자가 연결할 때만 연다.
+
+        인자:
+            fake: True 면 실제 카메라 대신 가짜 리그를 쓴다.
+            board_name: 체커보드 설정 이름 (None = app.yaml 의 활성 보드).
+            data_root: 데이터 폴더 (None = app.yaml 의 data_dir).
+            config_dir: 설정 폴더.
+            pairs_root: 원본 쌍을 저장할 폴더 (None = app.yaml 설정 또는 기본 위치).
+            stream_width: 웹 화면의 가로 크기 (px, 최소 200).
+            jpeg_quality: 웹 화면의 JPEG 품질 (1~100).
+            fake_speed: 가짜 리그에서 보드를 옮기는 속도.
+        """
         self.fake = fake
         self.config_dir = Path(config_dir)
         cfg = load_app_config(self.config_dir)
@@ -144,7 +155,11 @@ class StereoService:
                 self._reconnect_at = None
 
     def rigs(self) -> dict:
-        """설정된 리그와 좌우 카메라의 역할·시리얼을 반환한다."""
+        """설정된 리그와 좌우 카메라의 역할·시리얼을 반환한다.
+
+        반환:
+            {rigs: [이름, 동기 방식, 작업 거리, 좌우 프로파일·시리얼], default, fake}. 설정이 잘못된 리그는 error 에 이유를 담는다.
+        """
         entries = []
         for name in list_rigs(self.config_dir):
             try:
@@ -159,7 +174,14 @@ class StereoService:
         return {"rigs": entries, "default": self.default_rig, "fake": self.fake}
 
     def rig_config(self, name: str) -> RigProfile:
-        """목록에 있는 리그만 읽고 잘못된 설정은 서비스 오류로 알린다."""
+        """목록에 있는 리그만 읽고 잘못된 설정은 서비스 오류로 알린다.
+
+        인자:
+            name: 리그 설정 이름 (config/rigs 의 파일 이름).
+
+        반환:
+            읽은 리그 설정 (RigProfile). 목록에 없거나 설정이 잘못되면 ServiceError.
+        """
         if name not in list_rigs(self.config_dir):
             raise ServiceError(f"목록에 없는 리그입니다: {name}")
         try:
@@ -193,12 +215,24 @@ class StereoService:
                 raise ServiceError(f"리그 '{rig.name}' 의 왼쪽과 오른쪽 카메라 {label} 가 같습니다.")
 
     def owns_rig(self) -> bool:
-        """리그가 연결되었거나 자동 재연결을 기다리는지 반환한다."""
+        """리그가 연결되었거나 자동 재연결을 기다리는지 반환한다.
+
+        반환:
+            카메라를 쥐고 있거나 재연결할 예정이면 True.
+        """
         with self._lock:
             return self.rig is not None or self._reconnect_at is not None
 
     def connect(self, rig: RigProfile | str, force: bool = False) -> dict:
-        """선택한 리그를 열고 영상 취득을 시작한다."""
+        """선택한 리그를 열고 영상 취득을 시작한다.
+
+        인자:
+            rig: 리그 이름 또는 이미 읽은 리그 설정 (RigProfile).
+            force: True 면 계산하지 않은 중지 세션이 있어도 진행한다.
+
+        반환:
+            연결한 뒤의 상태 (status() 와 같음). 열지 못하면 ServiceError.
+        """
         profile = self.rig_config(rig) if isinstance(rig, str) else rig
         with self._operations:
             self._check_switch(force)
@@ -211,7 +245,14 @@ class StereoService:
         return self.status()
 
     def disconnect(self, force: bool = False) -> dict:
-        """리그를 닫고 자동 재연결을 취소한다."""
+        """리그를 닫고 자동 재연결을 취소한다.
+
+        인자:
+            force: True 면 계산하지 않은 중지 세션이 있어도 진행한다.
+
+        반환:
+            끊은 뒤의 상태 (status() 와 같음).
+        """
         with self._operations:
             self._check_switch(force)
             self._close_rig()
@@ -222,14 +263,22 @@ class StereoService:
         return self.status()
 
     def _check_switch(self, force: bool) -> None:
-        """촬영·계산 중이거나 폐기 확인이 필요한 세션 전환을 막는다."""
+        """촬영·계산 중이거나 폐기 확인이 필요한 세션 전환을 막는다.
+
+        인자:
+            force: True 면 계산하지 않은 중지 세션을 버려도 된다고 확인한 것. False 인데 남아 있으면 ConfirmRequired.
+        """
         if self.session_state in (SESSION_CAPTURING, SESSION_CALIBRATING):
             raise ServiceError("스테레오 촬영을 먼저 중지하거나 계산이 끝날 때까지 기다려 주세요.")
         if self.session_state == SESSION_STOPPED and self.session and self.session.n_captured and not force:
             raise ConfirmRequired("계산하지 않은 스테레오 촬영 세션이 있습니다. 연결을 바꾸시겠습니까?")
 
     def _open_rig(self, profile: RigProfile) -> None:
-        """리그를 열고 실패하면 생성한 카메라를 모두 닫는다."""
+        """리그를 열고 실패하면 생성한 카메라를 모두 닫는다.
+
+        인자:
+            profile: 열 리그 설정. 열기에 실패하거나 좌우 해상도가 다르면 ServiceError.
+        """
         camera = None
         try:
             if self.fake:
@@ -275,7 +324,14 @@ class StereoService:
         self.pub.set_banner("", "", 0)
 
     def _fake_pose(self, idle_pose):
-        """촬영 중에는 목표를 따라가고 그 외에는 고정된 보드 자세를 반환한다."""
+        """촬영 중에는 목표를 따라가고 그 외에는 고정된 보드 자세를 반환한다.
+
+        인자:
+            idle_pose: 촬영 중이 아닐 때 쓸 고정 자세 (rvec, tvec).
+
+        반환:
+            이번 프레임에 그릴 보드 자세 (rvec, tvec).
+        """
         hand = self._fake_hand
         return hand() if hand is not None and self.session_state == SESSION_CAPTURING else idle_pose
 
@@ -329,13 +385,21 @@ class StereoService:
             self._stop.wait(pause)
 
     def _placeholder(self) -> np.ndarray:
-        """리그 미연결 상태에서 보여줄 안내 이미지를 만든다."""
+        """리그 미연결 상태에서 보여줄 안내 이미지를 만든다.
+
+        반환:
+            안내 문구를 쓴 BGR 이미지 (가로 stream_width).
+        """
         vis = np.full((round(self.stream_width * 0.375), self.stream_width, 3), 40, np.uint8)
         return draw_texts(vis, [("스테레오 리그를 연결하세요", "Connect a stereo rig",
                                 (20, 20), (200, 210, 220), 25)])
 
     def _process(self, pair: FramePair) -> None:
-        """촬영을 판정하고 필요하면 계산을 예약한 뒤 화면을 발행한다."""
+        """촬영을 판정하고 필요하면 계산을 예약한 뒤 화면을 발행한다.
+
+        인자:
+            pair: 새로 들어온 동기화 영상 쌍 (FramePair).
+        """
         session, state = self.session, self.session_state
         frame = None
         auto_calibrate = False
@@ -376,6 +440,9 @@ class StereoService:
             far_mm: 이번 촬영의 먼 작업 거리 (mm).
             force: True 면 중지·완료된 이전 세션을 확인 없이 버린다 (409 확인 뒤 다시 보낼 때).
             seed: 골라서 다시 찍기 정보 {dir, keep, redo, serial... } (start_recapture 가 넘긴다). 일반 촬영이면 None.
+
+        반환:
+            촬영을 시작한 뒤의 상태 (status() 와 같음).
 
         예외:
             ConfirmRequired: 중지했거나 끝난 이전 세션이 있고 force 가 아닐 때.
@@ -530,14 +597,22 @@ class StereoService:
                                   "사라집니다 (저장한 결과와 사진은 그대로 남습니다). 새로 시작할까요?")
 
     def _refresh_progress(self, session: StereoSession) -> None:
-        """웹 상태에 필요한 진행률과 촬영 이름의 스냅샷을 만든다."""
+        """웹 상태에 필요한 진행률과 촬영 이름의 스냅샷을 만든다.
+
+        인자:
+            session: 진행률을 읽을 촬영 세션.
+        """
         snapshot = {**session.progress(), "can_calibrate": session.can_calibrate,
                     "captures": [capture["name"] for capture in session.captures]}
         with self._lock:
             self._progress = snapshot
 
     def stop_session(self) -> dict:
-        """촬영을 멈추고 이미 모인 사진 쌍은 계산할 수 있게 남긴다."""
+        """촬영을 멈추고 이미 모인 사진 쌍은 계산할 수 있게 남긴다.
+
+        반환:
+            멈춘 뒤의 상태 (status() 와 같음). 촬영 중이 아니면 ServiceError.
+        """
         with self._operations:
             self._capturing()
             with self._lock:
@@ -546,13 +621,21 @@ class StereoService:
         return self.status()
 
     def _capturing(self) -> StereoSession:
-        """촬영 가능한 상태의 현재 세션을 반환한다."""
+        """촬영 가능한 상태의 현재 세션을 반환한다.
+
+        반환:
+            지금 촬영 중인 세션. 촬영 중이 아니면 ServiceError.
+        """
         if self.session_state != SESSION_CAPTURING or self.session is None:
             raise ServiceError("스테레오 촬영을 먼저 시작하세요.")
         return self.session
 
     def skip(self) -> dict:
-        """현재 가이드 목표를 건너뛰고 진행 상태를 갱신한다."""
+        """현재 가이드 목표를 건너뛰고 진행 상태를 갱신한다.
+
+        반환:
+            다음 목표로 넘어간 뒤의 상태 (status() 와 같음).
+        """
         with self._operations:
             session = self._capturing()
             session.skip()
@@ -560,7 +643,11 @@ class StereoService:
         return self.status()
 
     def force_capture(self) -> dict:
-        """현재 동기화 쌍을 정밀 검출한 뒤 수동 촬영으로 추가한다."""
+        """현재 동기화 쌍을 정밀 검출한 뒤 수동 촬영으로 추가한다.
+
+        반환:
+            저장한 뒤의 상태 (status() 와 같음). 영상 쌍이 없거나 시각 차가 크거나 보드를 검출하지 못하면 ServiceError.
+        """
         with self._operations:
             session = self._capturing()
             pair = self.pub.latest_raw()
@@ -660,7 +747,11 @@ class StereoService:
             raise ServiceError(str(e)) from e
 
     def calibrate_now(self) -> dict:
-        """수동 계산을 백그라운드에서 시작하고 즉시 상태를 반환한다."""
+        """수동 계산을 백그라운드에서 시작하고 즉시 상태를 반환한다.
+
+        반환:
+            계산을 시작한 직후의 상태 (status() 와 같음). 세션이 없거나 쌍이 부족하면 ServiceError.
+        """
         with self._operations:
             if not self.session or self.session_state not in (SESSION_CAPTURING, SESSION_STOPPED):
                 raise ServiceError("계산할 스테레오 촬영 세션이 없습니다.")
@@ -690,7 +781,14 @@ class StereoService:
         self._calibration.start()
 
     def _calibrate_worker(self, session: StereoSession, serials: dict, meta: dict, previous: str) -> None:
-        """상태 잠금 없이 계산하고 재촬영을 요청하거나 버전 결과를 저장한다."""
+        """상태 잠금 없이 계산하고 재촬영을 요청하거나 버전 결과를 저장한다.
+
+        인자:
+            session: 계산할 촬영 세션.
+            serials: 결과에 적을 {역할: 카메라 시리얼}.
+            meta: 결과의 report.json 에 함께 남길 정보.
+            previous: 계산에 실패하면 되돌아갈 세션 상태.
+        """
         try:
             # CALIBRATING 상태에서는 이 스레드만 세션과 촬영 목록을 변경한다.
             report = session.calibrate()
@@ -720,7 +818,11 @@ class StereoService:
                 self._frame = None
 
     def status(self) -> dict:
-        """장치, 촬영, 짝 통계와 마지막 결과의 현재 스냅샷을 반환한다."""
+        """장치, 촬영, 짝 통계와 마지막 결과의 현재 스냅샷을 반환한다.
+
+        반환:
+            {rig, state, session, frame, recapture, intrinsics, last_calibration, banner}. 웹 화면이 그대로 쓴다.
+        """
         with self._lock:
             rig = self.rig
             banner = self.pub.current_banner()
@@ -747,7 +849,14 @@ class StereoService:
                     "last_calibration": self.last_calibration, "banner": banner[0] if banner else None}
 
     def session_images(self, name: str) -> tuple[Path, Path]:
-        """현재 세션에서 촬영한 쌍의 두 이미지 경로를 반환한다."""
+        """현재 세션에서 촬영한 쌍의 두 이미지 경로를 반환한다.
+
+        인자:
+            name: 촬영 쌍 이름 (상태의 captures 에 있는 것).
+
+        반환:
+            (왼쪽 경로, 오른쪽 경로). 없거나 이름 형식이 다르면 FileNotFoundError.
+        """
         with self._lock:
             session, progress = self.session, self._progress
         if not PAIR_NAME.fullmatch(name) or not session or not progress or name not in progress["captures"]:
@@ -758,19 +867,47 @@ class StereoService:
         return paths
 
     def result_path(self, rig: str, version: str) -> Path:
-        """지정한 스테레오 결과 버전의 폴더를 반환한다 (없거나 이름이 이상하면 FileNotFoundError)."""
+        """지정한 스테레오 결과 버전의 폴더를 반환한다 (없거나 이름이 이상하면 FileNotFoundError).
+
+        인자:
+            rig: 리그 이름.
+            version: 결과 버전 (날짜_시간).
+
+        반환:
+            결과 버전 폴더 경로.
+        """
         return self.results_repo.path(rig, version)
 
     def _read_result(self, rig: str, version: str) -> dict:
-        """무결성을 검사하고 정상 결과만 읽는다."""
+        """무결성을 검사하고 정상 결과만 읽는다.
+
+        인자:
+            rig: 리그 이름.
+            version: 결과 버전 (날짜_시간).
+
+        반환:
+            행렬·시리얼·검증 지표를 담은 결과 (dict). 저장 뒤에 파일이 바뀌었으면 오류를 낸다.
+        """
         return self.results_repo.load(rig, version, verify=True)
 
     def results(self) -> list[dict]:
-        """저장된 버전의 합격 여부와 무결성을 최신순으로 반환한다."""
+        """저장된 버전의 합격 여부와 무결성을 최신순으로 반환한다.
+
+        반환:
+            결과 버전마다 요약 하나를 담은 목록 (최신순).
+        """
         return self.results_repo.rows()
 
     def result_detail(self, rig: str, version: str) -> dict:
-        """결과 행렬, 검증 지표, 검사 상태와 다운로드할 파일 목록을 반환한다."""
+        """결과 행렬, 검증 지표, 검사 상태와 다운로드할 파일 목록을 반환한다.
+
+        인자:
+            rig: 리그 이름.
+            version: 결과 버전 (날짜_시간).
+
+        반환:
+            {rig, version, files, integrity, ...결과 값}. 무결성 검사에 실패하면 값 대신 integrity_error 에 이유를 담는다.
+        """
         files = self.results_repo.files(rig, version)
         out = {"rig": rig, "version": version, "files": files}
         try:
@@ -781,7 +918,16 @@ class StereoService:
         return {**out, **jsonable(result), "integrity": True}
 
     def rectify_preview(self, rig: str, version: str, width: int):
-        """무결성과 리그 일치를 검증하고 실시간 정렬 JPEG를 만드는 함수를 반환한다."""
+        """무결성과 리그 일치를 검증하고 실시간 정렬 JPEG를 만드는 함수를 반환한다.
+
+        인자:
+            rig: 리그 이름.
+            version: 적용할 결과 버전 (날짜_시간).
+            width: 좌우를 합친 가로 크기 (px).
+
+        반환:
+            마지막 화면 번호를 주면 (새 번호, JPEG) 를 돌려주는 함수. 리그가 연결되지 않았거나 시리얼·해상도가 다르면 ServiceError.
+        """
         try:
             result = self._read_result(rig, version)
         except FileNotFoundError:
@@ -802,7 +948,14 @@ class StereoService:
                      for i in (1, 2))
 
         def next_jpeg(after_id: int) -> tuple[int, bytes | None]:
-            """같은 리그의 새 영상 쌍을 정렬하고 수평선을 겹친 JPEG를 반환한다."""
+            """같은 리그의 새 영상 쌍을 정렬하고 수평선을 겹친 JPEG를 반환한다.
+
+            인자:
+                after_id: 이미 받은 화면 번호. 이보다 새로운 쌍을 기다린다.
+
+            반환:
+                (화면 번호, JPEG 바이트). 새 쌍이 없으면 JPEG 자리는 None.
+            """
             fid, pair = self.pub.wait_raw(after_id)
             if self.rig is not camera:
                 raise ServiceError("정렬 미리보기 중 리그 연결이 바뀌었습니다.")

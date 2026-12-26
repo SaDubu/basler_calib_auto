@@ -15,14 +15,22 @@ from calib.simulate import SimulatedHand
 
 @pytest.fixture()
 def small():
-    """테스트 속도를 위해 해상도를 절반으로 (화각은 같게)."""
+    """테스트 속도를 위해 해상도를 절반으로 (화각은 같게).
+
+    반환:
+        (프로파일, 보드, 촬영·계산 기준값).
+    """
     prof = copy.deepcopy(load_profile())
     prof.sensor.width, prof.sensor.height, prof.sensor.pixel_size_um = 1296, 972, 4.4
     return prof, load_board(), load_calibration_config()
 
 
 def test_targets_cover_grid_and_fit(small):
-    """목표 45개가 만들어지고, 모두 화면 안에 있으며, 기울임 각도가 맞는지."""
+    """목표 45개가 만들어지고, 모두 화면 안에 있으며, 기울임 각도가 맞는지.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+    """
     prof, board, _ = small
     K = prof.approx_camera_matrix()
     ts = generate_targets(board, K, prof.image_size)
@@ -40,7 +48,12 @@ def test_targets_cover_grid_and_fit(small):
 
 @pytest.mark.parametrize("idx", [4, 13, 22, 31, 40])
 def test_pose_estimation_matches_target_tilt(small, idx):
-    """목표 자세로 렌더링한 보드에서 추정한 기울기가 목표와 1.5° 이내인지."""
+    """목표 자세로 렌더링한 보드에서 추정한 기울기가 목표와 1.5° 이내인지.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        idx: 확인할 가이드 목표 번호.
+    """
     prof, board, _ = small
     K = prof.approx_camera_matrix()
     t = generate_targets(board, K, prof.image_size)[idx]
@@ -53,7 +66,12 @@ def test_pose_estimation_matches_target_tilt(small, idx):
 
 
 def test_wrong_tilt_is_rejected_with_hint(small, tmp_path):
-    """위치는 맞지만 기울기가 틀리면 촬영하지 않고 '빨간 모서리를 뒤로' 안내를 하는지."""
+    """위치는 맞지만 기울기가 틀리면 촬영하지 않고 '빨간 모서리를 뒤로' 안내를 하는지.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     prof, board, cfg = small
     s = GuidedSession(prof, board, cfg, tmp_path)
     left = next(t for t in s.targets if t.pose == "left_far" and t.pos == (1, 1))
@@ -68,7 +86,12 @@ def test_wrong_tilt_is_rejected_with_hint(small, tmp_path):
 
 
 def test_moving_board_is_not_captured(small, tmp_path):
-    """보드가 계속 움직이면 정지 판정이 실패해서 촬영하지 않는지."""
+    """보드가 계속 움직이면 정지 판정이 실패해서 촬영하지 않는지.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     prof, board, cfg = small
     s = GuidedSession(prof, board, cfg, tmp_path)
     t = s.current
@@ -81,7 +104,12 @@ def test_moving_board_is_not_captured(small, tmp_path):
 
 
 def test_full_simulated_session(small, tmp_path):
-    """가상의 손으로 15장 자동 촬영 → 캘리브레이션 RMS < 0.3 px, fx 가 2% 이내로 맞는지."""
+    """가상의 손으로 15장 자동 촬영 → 캘리브레이션 RMS < 0.3 px, fx 가 2% 이내로 맞는지.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     prof, board, cfg = small
     cfg = copy.deepcopy(cfg)
     cfg["capture"]["target_images"] = 15
@@ -101,7 +129,12 @@ def test_full_simulated_session(small, tmp_path):
 
 
 def test_recapture_reopens_target(small, tmp_path):
-    """재촬영 요청된 목표가 다음 목표로 먼저 나오는지."""
+    """재촬영 요청된 목표가 다음 목표로 먼저 나오는지.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     prof, board, cfg = small
     s = GuidedSession(prof, board, cfg, tmp_path)
     t = s.targets[5]
@@ -112,7 +145,12 @@ def test_recapture_reopens_target(small, tmp_path):
 
 
 def test_move_cue_points_to_target(small, tmp_path):
-    """보드를 옮겨야 할 때 화살표/문구가 목표 방향(오른쪽)을 가리키는지."""
+    """보드를 옮겨야 할 때 화살표/문구가 목표 방향(오른쪽)을 가리키는지.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     prof, board, cfg = small
     s = GuidedSession(prof, board, cfg, tmp_path)
     right = next(t for t in s.targets if t.pose == "front" and t.pos == (2, 1))
@@ -132,7 +170,14 @@ def test_guide_size_follows_working_distance():
     K = prof.approx_camera_matrix()
 
     def front_width(d):
-        """중앙 정면 목표의 화면상 가로 폭 (px) 과 거리 (mm)."""
+        """중앙 정면 목표의 화면상 가로 폭 (px) 과 거리 (mm).
+
+        인자:
+            d: 작업 거리 (mm).
+
+        반환:
+            (목표의 화면상 가로 폭 px, 카메라에서 목표까지 거리 mm).
+        """
         t = generate_targets(board, K, prof.image_size, distance_mm=d)[4]
         return float(np.ptp(t.outline[:, 0])), float(np.linalg.norm(t.tvec))
 
@@ -161,7 +206,12 @@ def test_too_close_distance_is_rejected_not_silently_moved():
 
 
 def test_auto_calibrate_again_after_recapture(small, tmp_path):
-    """재촬영으로 장수가 그대로여도 새 사진이 들어오면 자동 계산을 다시 하는지 (장수가 아닌 저장 횟수로 판단)."""
+    """재촬영으로 장수가 그대로여도 새 사진이 들어오면 자동 계산을 다시 하는지 (장수가 아닌 저장 횟수로 판단).
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     prof, board, cfg = small
     cfg = copy.deepcopy(cfg)
     cfg["capture"].update(target_images=1, min_images=1)
@@ -180,7 +230,12 @@ def test_auto_calibrate_again_after_recapture(small, tmp_path):
 
 
 def test_render_mirror_flips_picture_and_hint_arrows(small, tmp_path):
-    """좌우 반전 표시: 그림은 거울상이 되고, 안내 화살표(←→)는 보이는 방향으로 바뀐다. 판정 자체는 그대로."""
+    """좌우 반전 표시: 그림은 거울상이 되고, 안내 화살표(←→)는 보이는 방향으로 바뀐다. 판정 자체는 그대로.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     from app.guided import flip_hint_arrows, render
     prof, board, cfg = small
     s = GuidedSession(prof, board, cfg, tmp_path)

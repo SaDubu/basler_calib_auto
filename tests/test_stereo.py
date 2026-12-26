@@ -39,7 +39,14 @@ TEST_RIG = {
 
 @pytest.fixture(scope="module")
 def cfgdir(tmp_path_factory):
-    """설정 폴더 복사본 + 시험용 작은 카메라(960x720, 8 mm) + 시험용 리그 (속도를 위해 해상도를 줄임)."""
+    """설정 폴더 복사본 + 시험용 작은 카메라(960x720, 8 mm) + 시험용 리그 (속도를 위해 해상도를 줄임).
+
+    인자:
+        tmp_path_factory: 임시 폴더를 만드는 도구 (pytest).
+
+    반환:
+        시험용 카메라와 리그를 추가한 설정 폴더 경로.
+    """
     d = tmp_path_factory.mktemp("cfg") / "config"
     shutil.copytree(CONFIG_DIR, d)
     (d / "cameras" / "test_small.yaml").write_text(yaml.safe_dump({
@@ -52,13 +59,28 @@ def cfgdir(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def env(cfgdir):
-    """(리그, 보드, 기준값)."""
+    """(리그, 보드, 기준값).
+
+    인자:
+        cfgdir: 시험용 설정 폴더.
+
+    반환:
+        (리그 설정 RigProfile, 보드 BoardSpec, 촬영·계산 기준값 dict).
+    """
     return load_rig("test_rig", cfgdir), load_board(None, cfgdir), load_calibration_config(cfgdir)
 
 
 @pytest.fixture(scope="module")
 def dataset(cfgdir, env):
-    """가짜 리그로 만든 쌍들의 코너 (오른쪽 순서는 왼쪽에 맞춤) + 정답."""
+    """가짜 리그로 만든 쌍들의 코너 (오른쪽 순서는 왼쪽에 맞춤) + 정답.
+
+    인자:
+        cfgdir: 시험용 설정 폴더.
+        env: (리그, 보드, 기준값).
+
+    반환:
+        (정답을 아는 가짜 리그, 왼쪽 코너 목록, 오른쪽 코너 목록, 쌍 이름 목록). 각각 18쌍.
+    """
     rig, board, _ = env
     fake = FakeStereoRig(rig, board, cfgdir, seed=3)
     K_l, K_r = (rig.camera_profile(r, cfgdir).approx_camera_matrix() for r in ("left", "right"))
@@ -80,7 +102,11 @@ def dataset(cfgdir, env):
 
 # ---------------------------------------------------------------- 설정
 def test_rig_config_and_nominal_extrinsics(env):
-    """리그 설정을 읽고, 설계값 외부 파라미터가 '오른쪽 카메라가 +x 쪽, 안쪽으로 모음'과 맞는지."""
+    """리그 설정을 읽고, 설계값 외부 파라미터가 '오른쪽 카메라가 +x 쪽, 안쪽으로 모음'과 맞는지.
+
+    인자:
+        env: (리그, 보드, 기준값).
+    """
     rig, _, _ = env
     R, T = rig.nominal_extrinsics()
     assert rig.left.serial == "L-001" and rig.right.serial == "R-001"
@@ -91,7 +117,11 @@ def test_rig_config_and_nominal_extrinsics(env):
 
 
 def test_rig_config_errors(cfgdir):
-    """시리얼 중복, 오른쪽 누락, 잘못된 동기 방식은 읽을 때 오류."""
+    """시리얼 중복, 오른쪽 누락, 잘못된 동기 방식은 읽을 때 오류.
+
+    인자:
+        cfgdir: 시험용 카메라와 리그를 추가한 설정 폴더.
+    """
     bad = yaml.safe_load(yaml.safe_dump(TEST_RIG))
     bad["rig"]["cameras"][1]["serial"] = "L-001"
     bad["sync"]["mode"] = "magic"
@@ -150,7 +180,11 @@ class _RecCam:
 
 
 def test_configure_sync_hardware_and_action(env):
-    """hardware: 주 카메라 소프트웨어 트리거 + 출력선, 보조 카메라 입력선 트리거. action: 둘 다 Action1."""
+    """hardware: 주 카메라 소프트웨어 트리거 + 출력선, 보조 카메라 입력선 트리거. action: 둘 다 Action1.
+
+    인자:
+        env: (리그, 보드, 기준값).
+    """
     rig, _, _ = env
     sync = rig.sync
     sync.mode = "hardware"
@@ -169,7 +203,11 @@ def test_configure_sync_hardware_and_action(env):
 
 
 def test_software_trigger_pair(cfgdir):
-    """좌우 각 카메라가 한 번씩 촬영하고, 설정을 읽어 확인할 수 없으면 중단한다."""
+    """좌우 각 카메라가 한 번씩 촬영하고, 설정을 읽어 확인할 수 없으면 중단한다.
+
+    인자:
+        cfgdir: 시험용 카메라와 리그를 추가한 설정 폴더.
+    """
     sync = load_rig("test_rig", cfgdir).sync
     sync.mode = "software_trigger"
     left, right = _RecCam(), _RecCam()
@@ -187,7 +225,11 @@ def test_software_trigger_pair(cfgdir):
 
 
 def test_trigger_window(cfgdir):
-    """인접한 촬영 주기의 허용 구간이 겹치지 않게 설정을 검사한다."""
+    """인접한 촬영 주기의 허용 구간이 겹치지 않게 설정을 검사한다.
+
+    인자:
+        cfgdir: 시험용 카메라와 리그를 추가한 설정 폴더.
+    """
     data = {**TEST_RIG, "sync": {"mode": "software_trigger", "trigger_hz": 5, "max_pair_dt_ms": 100}}
     path = cfgdir / "rigs" / "test_window.yaml"
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
@@ -196,7 +238,12 @@ def test_trigger_window(cfgdir):
 
 
 def test_fake_stereo_stream(env, cfgdir):
-    """가짜 리그 스트림에서 짝이 만들어지고, 오른쪽이 늦으면 기준 초과로 버려진다."""
+    """가짜 리그 스트림에서 짝이 만들어지고, 오른쪽이 늦으면 기준 초과로 버려진다.
+
+    인자:
+        env: (리그, 보드, 기준값).
+        cfgdir: 시험용 카메라와 리그를 추가한 설정 폴더.
+    """
     rig, board, _ = env
     with FakeStereoRig(rig, board, cfgdir, seed=0) as fake:
         fake.start_stream()
@@ -215,7 +262,12 @@ def test_fake_stereo_stream(env, cfgdir):
 
 # ---------------------------------------------------------------- 가이드 / 코너 순서
 def test_transform_target_matches_truth(env, dataset):
-    """왼쪽 기준 목표를 정답 R, T 로 옮긴 윤곽이 가짜 리그가 실제로 그리는 위치와 같다."""
+    """왼쪽 기준 목표를 정답 R, T 로 옮긴 윤곽이 가짜 리그가 실제로 그리는 위치와 같다.
+
+    인자:
+        env: (리그, 보드, 기준값).
+        dataset: (가짜 리그, 왼쪽 코너, 오른쪽 코너, 쌍 이름).
+    """
     rig, board, _ = env
     fake = dataset[0]
     K = fake.true_K["left"]
@@ -226,7 +278,12 @@ def test_transform_target_matches_truth(env, dataset):
 
 
 def test_align_right_corners_fixes_flip(env, dataset):
-    """오른쪽 코너 순서를 일부러 뒤집으면 설계값으로 되돌린다."""
+    """오른쪽 코너 순서를 일부러 뒤집으면 설계값으로 되돌린다.
+
+    인자:
+        env: (리그, 보드, 기준값).
+        dataset: (가짜 리그, 왼쪽 코너, 오른쪽 코너, 쌍 이름).
+    """
     rig, board, _ = env
     _, cl, cr, _ = dataset
     R0, T0 = rig.nominal_extrinsics()
@@ -263,7 +320,12 @@ def test_split_holdout():
 
 # ---------------------------------------------------------------- 계산 정확도
 def test_stereo_calibration_recovers_truth(env, dataset):
-    """내부 파라미터를 쌍 사진으로 계산해도 R, T 를 정답에 가깝게 찾고, 정렬 후 행이 맞는다."""
+    """내부 파라미터를 쌍 사진으로 계산해도 R, T 를 정답에 가깝게 찾고, 정렬 후 행이 맞는다.
+
+    인자:
+        env: (리그, 보드, 기준값).
+        dataset: (가짜 리그, 왼쪽 코너, 오른쪽 코너, 쌍 이름).
+    """
     rig, board, cfg = env
     fake, cl, cr, names = dataset
     rep = run_stereo_calibration(board, cl, cr, names, fake.image_size, cfg)
@@ -282,7 +344,12 @@ def test_stereo_calibration_recovers_truth(env, dataset):
 
 
 def test_stereo_calibration_with_given_intrinsics_and_outlier(env, dataset):
-    """정답 내부 파라미터를 주면 그대로 쓰고, 어긋난 쌍(시각 차로 한쪽이 움직인 것)은 이상치로 빠진다."""
+    """정답 내부 파라미터를 주면 그대로 쓰고, 어긋난 쌍(시각 차로 한쪽이 움직인 것)은 이상치로 빠진다.
+
+    인자:
+        env: (리그, 보드, 기준값).
+        dataset: (가짜 리그, 왼쪽 코너, 오른쪽 코너, 쌍 이름).
+    """
     rig, board, cfg = env
     fake, cl, cr, names = dataset
     cr2 = [c.copy() for c in cr]
@@ -303,7 +370,12 @@ def test_stereo_calibration_with_given_intrinsics_and_outlier(env, dataset):
 
 
 def test_rectified_rows_with_truth(env, dataset):
-    """정답 파라미터로 정렬하면 대응 코너의 행 차이가 검출 오차 수준이다 (정렬 계산 자체 확인)."""
+    """정답 파라미터로 정렬하면 대응 코너의 행 차이가 검출 오차 수준이다 (정렬 계산 자체 확인).
+
+    인자:
+        env: (리그, 보드, 기준값).
+        dataset: (가짜 리그, 왼쪽 코너, 오른쪽 코너, 쌍 이름).
+    """
     from calib.stereo import StereoResult
     rig, board, _ = env
     fake, cl, cr, _ = dataset
@@ -318,7 +390,13 @@ def test_rectified_rows_with_truth(env, dataset):
 
 # ---------------------------------------------------------------- 결과 저장
 def test_stereo_result_save_load_integrity(env, dataset, tmp_path):
-    """새 버전 폴더, 읽기 전용, 해시 검사, ROS 내보내기, 사용할 버전 지정 (모노와 같은 규칙)."""
+    """새 버전 폴더, 읽기 전용, 해시 검사, ROS 내보내기, 사용할 버전 지정 (모노와 같은 규칙).
+
+    인자:
+        env: (리그, 보드, 기준값).
+        dataset: (가짜 리그, 왼쪽 코너, 오른쪽 코너, 쌍 이름).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     rig, board, cfg = env
     fake, cl, cr, names = dataset
     rep = run_stereo_calibration(board, cl, cr, names, fake.image_size, cfg)
@@ -345,7 +423,13 @@ def test_stereo_result_save_load_integrity(env, dataset, tmp_path):
 
 # ---------------------------------------------------------------- 가이드 세션 (가상의 손)
 def test_stereo_session_guided_capture(env, cfgdir, tmp_path):
-    """가상의 손이 목표를 따라가면 두 화면 판정을 통과해 자동 촬영되고, 다 모이면 계산된다."""
+    """가상의 손이 목표를 따라가면 두 화면 판정을 통과해 자동 촬영되고, 다 모이면 계산된다.
+
+    인자:
+        env: (리그, 보드, 기준값).
+        cfgdir: 시험용 카메라와 리그를 추가한 설정 폴더.
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     rig, board, cfg = env
     cfg2 = {**cfg, "stereo": {**cfg["stereo"], "target_pairs": 10, "min_pairs": 8}}
     profiles = {r: rig.camera_profile(r, cfgdir) for r in ("left", "right")}
@@ -370,7 +454,11 @@ def test_stereo_session_guided_capture(env, cfgdir, tmp_path):
 
 
 def test_real_rig_requires_serials_before_opening(cfgdir):
-    """시리얼(또는 IP)이 빈 리그는 카메라를 열기 전에 막는다 (둘 다 '첫 카메라'를 여는 일을 방지)."""
+    """시리얼(또는 IP)이 빈 리그는 카메라를 열기 전에 막는다 (둘 다 '첫 카메라'를 여는 일을 방지).
+
+    인자:
+        cfgdir: 시험용 카메라와 리그를 추가한 설정 폴더.
+    """
     from core.rig import StereoRig
     rig = load_rig("test_rig", cfgdir)
     rig.cameras["right"].serial = None
@@ -384,7 +472,11 @@ def test_real_rig_requires_serials_before_opening(cfgdir):
 
 
 def test_offline_calib_serials_come_from_args_or_rig(cfgdir):
-    """저장한 사진으로 계산할 때 시리얼은 명령줄 값을 먼저, 없으면 리그 파일 값을 쓴다."""
+    """저장한 사진으로 계산할 때 시리얼은 명령줄 값을 먼저, 없으면 리그 파일 값을 쓴다.
+
+    인자:
+        cfgdir: 시험용 카메라와 리그를 추가한 설정 폴더.
+    """
     from app.stereo_cli import offline_serials
     rig = load_rig("test_rig", cfgdir)
     assert offline_serials(rig) == {"left": "L-001", "right": "R-001"}

@@ -7,7 +7,16 @@ from .ui_text import draw_texts
 
 
 def side_by_side(left: np.ndarray, right: np.ndarray, width: int) -> np.ndarray:
-    """흑백 또는 컬러인 두 영상을 같은 높이로 축소해 나란히 붙인다."""
+    """흑백 또는 컬러인 두 영상을 같은 높이로 축소해 나란히 붙인다.
+
+    인자:
+        left: 왼쪽 영상 (흑백 또는 BGR).
+        right: 오른쪽 영상 (흑백 또는 BGR).
+        width: 합친 결과의 가로 크기 (px). 절반씩 나눠 쓴다.
+
+    반환:
+        왼쪽|오른쪽으로 붙인 BGR 영상. 높이는 왼쪽 영상의 비율을 따른다.
+    """
     height = max(1, round(left.shape[0] * (width // 2) / left.shape[1]))
     frames = []
     for frame, w in ((left, width // 2), (right, width - width // 2)):
@@ -18,7 +27,19 @@ def side_by_side(left: np.ndarray, right: np.ndarray, width: int) -> np.ndarray:
 
 
 def stereo_render(pair, state, session, width: int, banner=None, show_keys: bool = False) -> np.ndarray:
-    """두 화면에 각각 가이드를 그리고, 공통 안내와 선택적 키 안내를 겹친다."""
+    """두 화면에 각각 가이드를 그리고, 공통 안내와 선택적 키 안내를 겹친다.
+
+    인자:
+        pair: 그릴 영상 쌍 (FramePair).
+        state: 이 쌍의 판정 결과 (StereoFrameState). None 이면 가이드 없이 영상만 붙인다.
+        session: 촬영 세션 (StereoSession). state 가 있을 때 영상 크기와 목표를 읽는다.
+        width: 합친 결과의 가로 크기 (px).
+        banner: 겹쳐 쓸 안내 (한국어, 영어). 없으면 None.
+        show_keys: True 면 단축키 안내까지 보여 준다 (OpenCV 창용).
+
+    반환:
+        안내를 겹쳐 그린 BGR 영상.
+    """
     if state is None:
         vis = side_by_side(pair.left, pair.right, width)
     else:
@@ -43,7 +64,16 @@ def stereo_render(pair, state, session, width: int, banner=None, show_keys: bool
 
 
 def alignment_preview(pair, maps: tuple, width: int) -> np.ndarray:
-    """저장한 보정 맵을 적용한 뒤 양쪽을 가로지르는 수평선을 표시한다."""
+    """저장한 보정 맵을 적용한 뒤 양쪽을 가로지르는 수평선을 표시한다.
+
+    인자:
+        pair: 정렬할 영상 쌍 (FramePair).
+        maps: (왼쪽 remap 맵 2개, 오른쪽 remap 맵 2개). cv2.initUndistortRectifyMap 의 결과.
+        width: 합친 결과의 가로 크기 (px).
+
+    반환:
+        정렬한 좌우를 붙이고 수평선 7개를 그은 BGR 영상. 같은 점이 같은 선 위에 있으면 정렬이 맞은 것이다.
+    """
     left = cv2.remap(pair.left, *maps[0], cv2.INTER_LINEAR)
     right = cv2.remap(pair.right, *maps[1], cv2.INTER_LINEAR)
     vis = side_by_side(left, right, width)

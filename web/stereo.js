@@ -24,6 +24,7 @@
   let liveResult = null;
 
   // 같은 문구는 다시 그리지 않아 읽기 프로그램의 반복 알림을 줄인다.
+  //   selector: CSS 선택자, text: 보여 줄 글자 → 반환: 없음
   function setText(selector, text) {
     const element = $(selector);
     if (element.textContent !== text) element.textContent = text;
@@ -50,6 +51,7 @@
   }
 
   // 현재 카메라의 시리얼과 일치하고 무결한 모노 결과만 표시한다.
+  //   serials: {left, right} 카메라 시리얼 (빈 문자열 = 연결 안 됨) → 반환: 없음 (선택 목록을 채움)
   async function loadMonoResults(serials) {
     displaySerials = serials;
     const choices = roles.map(([, , id]) => $("#stereo" + id + "Result"));
@@ -96,12 +98,14 @@
   }
 
   // 작업 거리 입력칸(cm)에서 mm 값을 읽는다. 비었으면 null (서버가 리그 설정 범위를 씀).
+  //   selector: 입력칸의 CSS 선택자 → 반환: 거리 (mm) 또는 null
   function readDistance(selector) {
     const text = $(selector).value.trim();
     return text === "" ? null : Number(text) * 10;
   }
 
   // 연결된 리그의 기본 작업 거리 범위를 입력칸 안내로 보여 준다.
+  //   range: [가까움, 멂] (mm), 리그가 없으면 null → 반환: 없음
   function renderDistanceHint(range) {
     const text = range ? Math.round(range[0] / 10) + " ~ " + Math.round(range[1] / 10) : "";
     $("#stereoNear").placeholder = range ? String(Math.round(range[0] / 10)) : "가까움";
@@ -111,6 +115,7 @@
   }
 
   // 시리얼, 동기 방식과 좌우 영상 짝짓기 수치를 표시한다.
+  //   rig: 서버 상태의 rig 부분 → 반환: 없음
   function renderRig(rig) {
     const chip = $("#stereoChip");
     chip.className = "chip " + (rig.connected ? "ok" : "err");
@@ -128,7 +133,11 @@
       }
     }
     const mode = rig.info?.sync_mode;
+    // 좌우 장수를 한 줄 글자로 만든다.
+    //   v: {left, right} 또는 없음 → 반환: "왼쪽 / 오른쪽" (없으면 "—")
     const counts = (v) => v ? `${v.left} / ${v.right}` : "—";
+    // 시각 차를 소수 둘째 자리 글자로 만든다.
+    //   v: 시각 차 (ms) 또는 없음 → 반환: 문자열 (없으면 "—")
     const delta = (v) => v == null ? "—" : fmt(v, 2);
     const modeName = { hardware: "하드웨어", action: "GigE 액션", software: "자유 실행", software_trigger: "좌우 SW 트리거", fake: "시뮬레이션" }[mode];
     const items = [
@@ -156,6 +165,7 @@
   }
 
   // 현재 목표의 거리와 최근 촬영한 쌍을 갱신한다.
+  //   session: 촬영 세션의 진행 상태 (없으면 null), phase: 세션 상태 이름 → 반환: 없음
   function renderProgress(session, phase) {
     const current = phase === "capturing" ? session?.targets.find((target) => target.id === session.current) : null;
     const progress = $("#stereoProgress");
@@ -176,6 +186,7 @@
   }
 
   // 계산이 끝났지만 재촬영이 필요해 저장하지 못했을 때, 이유와 다시 찍을 위치 목록을 보여 준다.
+  //   next: 서버 상태 전체, cal: 마지막 계산 결과 (없으면 null) → 반환: 없음 (재촬영할 곳이 없으면 숨김)
   function renderRecapture(next, cal) {
     const box = $("#stereoRecapture");
     const pending = (next.session?.targets || []).filter((target) => target.recapture && !target.done);
@@ -194,6 +205,7 @@
   }
 
   // 왼쪽과 오른쪽의 판정, 이번 세션의 결과 요약을 갱신한다.
+  //   next: 서버가 보낸 스테레오 상태 전체 → 반환: 없음 (화면과 버튼을 갱신)
   function renderStereoStatus(next) {
     state = next;
     renderRig(next.rig);
@@ -223,6 +235,7 @@
   }
 
   // 저장한 원본 쌍 목록을 그린다. 사용자가 쓴 문구는 textContent 로만 넣는다.
+  //   data: {root: 저장 폴더, items: 원본 쌍 목록} → 반환: 없음
   function renderRawList(data) {
     setText("#rawRoot", data.root ? "저장 폴더: " + data.root : "");
     const list = $("#rawList");
@@ -301,6 +314,8 @@
   }
 
   // 여러 촬영 명령이 동시에 제출되지 않도록 버튼을 잠근다.
+  //   path: /api/stereo 뒤의 경로, body: 보낼 값 (없으면 생략), message: 성공했을 때 알림 (없으면 생략)
+  //   반환: 없음 (성공하면 받은 상태로 화면을 갱신)
   async function command(path, body, message) {
     if (busy) return;
     busy = true;
@@ -315,6 +330,7 @@
   }
 
   // 버전 키에서 서버가 기록한 날짜와 시간을 표시한다.
+  //   version: 버전 이름 (날짜_시간) → 반환: "YYYY-MM-DD hh:mm:ss" (형식이 다르면 "—")
   function versionDate(version) {
     const date = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/.exec(version);
     return date ? `${date[1]}-${date[2]}-${date[3]} ${date[4]}:${date[5]}:${date[6]}` : "—";
@@ -339,6 +355,7 @@
   }
 
   // 선택한 버전의 행렬과 지표를 표시하고 실시간 정렬 미리보기를 연결한다.
+  //   rig: 리그 이름, version: 결과 버전 → 반환: 없음 (상세 화면을 그림)
   async function showStereoResult(rig, version) {
     selected = rig + "/" + version;
     const request = ++loadSequence;

@@ -148,7 +148,14 @@ class StereoSession:
         failed: list[str] = []
 
         def find(fname: str) -> Path | None:
-            """이전 폴더나 rejected/ 에서 파일을 찾는다."""
+            """이전 폴더나 rejected/ 에서 파일을 찾는다.
+
+            인자:
+                fname: 찾을 사진 파일 이름.
+
+            반환:
+                찾은 경로 (원래 폴더를 먼저 본다). 없으면 None.
+            """
             return next((p for p in (prev / fname, prev / "rejected" / fname) if p.is_file()), None)
 
         for name in keep:

@@ -23,7 +23,11 @@ from calib.patterns import detect_checkerboard, sharpness, to_gray
 
 
 def small_color_profile():
-    """시험용 작은 컬러 프로파일 (aca2500 화각 유지, 해상도 절반, BayerRG8)."""
+    """시험용 작은 컬러 프로파일 (aca2500 화각 유지, 해상도 절반, BayerRG8).
+
+    반환:
+        BayerRG8, 1296x972 로 바꾼 프로파일 복사본 (CameraProfile).
+    """
     prof = copy.deepcopy(load_profile())
     prof.sensor.width, prof.sensor.height, prof.sensor.pixel_size_um = 1296, 972, 4.4
     prof.acquisition.pixel_format = "BayerRG8"
@@ -31,7 +35,14 @@ def small_color_profile():
 
 
 def is_colorful(img: np.ndarray) -> bool:
-    """3채널이고 채널끼리 평균이 확실히 다른지 (흑백을 3채널로 복사한 것이 아닌지)."""
+    """3채널이고 채널끼리 평균이 확실히 다른지 (흑백을 3채널로 복사한 것이 아닌지).
+
+    인자:
+        img: 검사할 영상.
+
+    반환:
+        컬러로 보이면 True, 흑백이거나 채널이 모두 비슷하면 False.
+    """
     if img.ndim != 3 or img.shape[2] != 3:
         return False
     m = img.reshape(-1, 3).mean(axis=0)
@@ -39,7 +50,12 @@ def is_colorful(img: np.ndarray) -> bool:
 
 
 def wait_for(fn, timeout=30.0):
-    """fn() 이 참이 될 때까지 기다린다."""
+    """fn() 이 참이 될 때까지 기다린다.
+
+    인자:
+        fn: 인자 없이 부르는 조건 함수.
+        timeout: 최대 대기 시간 (초). 지나면 TimeoutError.
+    """
     t0 = time.time()
     while time.time() - t0 < timeout:
         if fn():
@@ -75,7 +91,11 @@ def test_fake_color_camera_gives_bgr_and_detects():
 
 
 def test_guided_capture_keeps_color(tmp_path):
-    """가이드 자동 촬영이 컬러 프레임을 판정하고, 저장 사진도 컬러 그대로인지."""
+    """가이드 자동 촬영이 컬러 프레임을 판정하고, 저장 사진도 컬러 그대로인지.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     prof, board, cfg = small_color_profile(), load_board(), load_calibration_config()
     s = GuidedSession(prof, board, cfg, tmp_path)
     t = s.current
@@ -91,7 +111,11 @@ def test_guided_capture_keeps_color(tmp_path):
 
 
 def test_camera_converts_color_with_pylon_converter(monkeypatch):
-    """실제 카메라 경로: 컬러 포맷이면 pylon 변환기(BGR8)를 거치고, 흑백 포맷이면 그대로인지 (pylon 흉내)."""
+    """실제 카메라 경로: 컬러 포맷이면 pylon 변환기(BGR8)를 거치고, 흑백 포맷이면 그대로인지 (pylon 흉내).
+
+    인자:
+        monkeypatch: 테스트 동안만 함수·설정을 바꾸는 도구 (pytest).
+    """
     calls = []
 
     class FakeConverter:
@@ -100,7 +124,14 @@ def test_camera_converts_color_with_pylon_converter(monkeypatch):
         OutputBitAlignment = None
 
         def Convert(self, res):  # noqa: N802
-            """변환 호출을 기록하고 (H, W, 3) 이미지를 돌려준다."""
+            """변환 호출을 기록하고 (H, W, 3) 이미지를 돌려준다.
+
+            인자:
+                res: pylon 촬영 결과 흉내 (GetArray 로 원본 배열을 준다).
+
+            반환:
+                GetArray 로 BGR 배열을 주는 객체.
+            """
             calls.append(self.OutputPixelFormat)
             bgr = np.dstack([res.GetArray()] * 3)
             return types.SimpleNamespace(GetArray=lambda: bgr)
@@ -120,7 +151,11 @@ def test_camera_converts_color_with_pylon_converter(monkeypatch):
 
 
 def test_web_preview_is_color(tmp_path):
-    """웹 미리보기(JPEG)가 컬러로 나오는지."""
+    """웹 미리보기(JPEG)가 컬러로 나오는지.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     from fastapi.testclient import TestClient
     from app.server import create_app
     from app.service import CalibService
@@ -129,7 +164,12 @@ def test_web_preview_is_color(tmp_path):
     _open = svc._open_camera
 
     def open_color(dev, profile=None):
-        """작은 컬러 프로파일로 연다."""
+        """작은 컬러 프로파일로 연다.
+
+        인자:
+            dev: 열 장치 정보 (dict).
+            profile: 원래 함수와 모양을 맞추기 위한 값 (쓰지 않는다).
+        """
         _open(dev, profile=small_color_profile())
     svc._open_camera = open_color
     with TestClient(create_app(svc)) as c:
@@ -141,7 +181,11 @@ def test_web_preview_is_color(tmp_path):
 
 
 def test_stereo_color_pair(tmp_path):
-    """컬러 리그면 가짜 스테레오 리그가 두 화면 모두 컬러 쌍을 주고 보드가 검출되는지."""
+    """컬러 리그면 가짜 스테레오 리그가 두 화면 모두 컬러 쌍을 주고 보드가 검출되는지.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     d = tmp_path / "config"
     shutil.copytree(CONFIG_DIR, d)
     (d / "cameras" / "test_color.yaml").write_text(yaml.safe_dump({

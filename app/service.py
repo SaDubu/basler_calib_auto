@@ -374,7 +374,11 @@ class CalibService:
         return self.camera_status()
 
     def owns_camera(self) -> bool:
-        """카메라 연결 또는 자동 재연결 예약이 남았는지 반환한다."""
+        """카메라 연결 또는 자동 재연결 예약이 남았는지 반환한다.
+
+        반환:
+            연결되어 있거나 재연결을 기다리면 True, 아니면 False.
+        """
         with self._lock:
             return self.hub.owns()
 

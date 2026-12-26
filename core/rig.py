@@ -332,7 +332,11 @@ class StereoRig(CameraGroup):
                                  self.cams["right"].latest_frame_meta())
 
     def stream_stats(self) -> dict:
-        """양쪽 취득 실패 수와 송신 중인 트리거의 오류를 화면에 전달한다."""
+        """양쪽 취득 실패 수와 송신 중인 트리거의 오류를 화면에 전달한다.
+
+        반환:
+            {incomplete: 역할별 취득 실패 수, trigger_error: 마지막 트리거 오류 또는 None}.
+        """
         loop = self._trigger
         return {"incomplete": self.incomplete_counts(),
                 "trigger_error": loop.last_error if loop else None}

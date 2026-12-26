@@ -90,6 +90,9 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
 
         인자:
             app: FastAPI 앱.
+
+        반환:
+            시작 준비가 끝난 뒤 값 없이 한 번 넘긴다 (yield). 서버가 끝나면 이어서 정리한다.
         """
         try:
             if manage_service:

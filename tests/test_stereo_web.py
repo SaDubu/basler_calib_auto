@@ -22,7 +22,15 @@ from test_stereo import TEST_RIG, cfgdir
 
 @pytest.fixture
 def stereo_client(cfgdir, tmp_path):
-    """작은 리그를 웹으로 열고 설정 폴더와 결과를 격리한다."""
+    """작은 리그를 웹으로 열고 설정 폴더와 결과를 격리한다.
+
+    인자:
+        cfgdir: 시험용 설정 폴더.
+        tmp_path: 데이터를 저장할 임시 폴더 (pytest).
+
+    반환:
+        (TestClient, StereoService) 를 내놓고, 테스트가 끝나면 서버를 닫는다 (yield).
+    """
     mono = CalibService(fake=True, config_dir=cfgdir, data_root=tmp_path, auto_connect=False)
     stereo = StereoService(fake=True, config_dir=cfgdir, data_root=tmp_path, stream_width=640, fake_speed=0.75)
     stereo.calib_cfg["stereo"] = {**stereo.calib_cfg["stereo"], "target_pairs": 10, "min_pairs": 8}
@@ -31,7 +39,16 @@ def stereo_client(cfgdir, tmp_path):
 
 
 def wait_for_status(client, predicate, seconds=55):
-    """조건이 맞는 스테레오 상태를 기다리고 시간 초과에는 마지막 상태를 보여준다."""
+    """조건이 맞는 스테레오 상태를 기다리고 시간 초과에는 마지막 상태를 보여준다.
+
+    인자:
+        client: 웹 시험 클라이언트 (TestClient).
+        predicate: 상태 dict 를 받아 기다리던 상태면 True 를 주는 함수.
+        seconds: 최대 대기 시간 (초).
+
+    반환:
+        조건을 처음 만족한 상태 (dict). 시간이 지나거나 계산이 실패하면 테스트를 실패로 끝낸다.
+    """
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         state = client.get("/api/stereo/session/status").json()
@@ -44,13 +61,21 @@ def wait_for_status(client, predicate, seconds=55):
 
 
 def connect_stereo(client):
-    """테스트용 리그를 연결한다."""
+    """테스트용 리그를 연결한다.
+
+    인자:
+        client: 웹 시험 클라이언트 (TestClient).
+    """
     response = client.post("/api/stereo/connect", json={"rig": "test_rig"})
     assert response.status_code == 200, response.text
 
 
 def test_stereo_connection_and_stream(stereo_client):
-    """모노 점유 확인, 좌우 한 화면 스트림과 양방향 연결 전환을 검증한다."""
+    """모노 점유 확인, 좌우 한 화면 스트림과 양방향 연결 전환을 검증한다.
+
+    인자:
+        stereo_client: (TestClient, StereoService).
+    """
     client, _ = stereo_client
     host = client.get("/")
     assert 'data-tab="stereo"' in host.text
@@ -75,13 +100,25 @@ def test_stereo_connection_and_stream(stereo_client):
 
 
 def test_stereo_capture_to_read_only_result(stereo_client, monkeypatch):
-    """10쌍 자동 촬영, 계산 중 상태 응답, 정렬과 결과 무결성을 확인한다."""
+    """10쌍 자동 촬영, 계산 중 상태 응답, 정렬과 결과 무결성을 확인한다.
+
+    인자:
+        stereo_client: (TestClient, StereoService).
+        monkeypatch: 테스트 동안만 함수·설정을 바꾸는 도구 (pytest).
+    """
     client, stereo = stereo_client
     entered, release = threading.Event(), threading.Event()
     calibrate = StereoSession.calibrate
 
     def paused_calibration(session):
-        """상태 응답이 계산 종료를 기다리는지 확인할 수 있게 제어한다."""
+        """상태 응답이 계산 종료를 기다리는지 확인할 수 있게 제어한다.
+
+        인자:
+            session: 계산할 촬영 세션 (StereoSession).
+
+        반환:
+            원래 calibrate 가 준 계산 결과.
+        """
         entered.set()
         assert release.wait(8)
         return calibrate(session)
@@ -149,7 +186,11 @@ def test_stereo_capture_to_read_only_result(stereo_client, monkeypatch):
 
 
 def test_stereo_reuses_matching_mono_result(stereo_client):
-    """카메라 해상도가 맞는 모노 버전만 가져오고 반대쪽은 쌍으로 계산한다."""
+    """카메라 해상도가 맞는 모노 버전만 가져오고 반대쪽은 쌍으로 계산한다.
+
+    인자:
+        stereo_client: (TestClient, StereoService).
+    """
     client, stereo = stereo_client
     connect_stereo(client)
     camera = stereo.rig.profiles["left"]
@@ -170,7 +211,12 @@ def test_stereo_reuses_matching_mono_result(stereo_client):
 
 
 def test_stereo_reconnect_preserves_session(stereo_client, monkeypatch):
-    """카메라 스트림이 끊겨도 재연결 뒤 같은 촬영 세션으로 이어간다."""
+    """카메라 스트림이 끊겨도 재연결 뒤 같은 촬영 세션으로 이어간다.
+
+    인자:
+        stereo_client: (TestClient, StereoService).
+        monkeypatch: 테스트 동안만 함수·설정을 바꾸는 도구 (pytest).
+    """
     client, stereo = stereo_client
     monkeypatch.setattr("app.stereo_service.RECONNECT_INTERVAL_S", 0.01)
     connect_stereo(client)
@@ -199,7 +245,12 @@ def test_pairing_warning_names_the_missing_camera():
 
 
 def test_status_shows_pairing_warning_when_right_frames_stop(stereo_client, monkeypatch):
-    """오른쪽 영상이 없어 쌍이 한동안 멈추면 상태에 안내가 나오고, 정상일 때는 나오지 않는다."""
+    """오른쪽 영상이 없어 쌍이 한동안 멈추면 상태에 안내가 나오고, 정상일 때는 나오지 않는다.
+
+    인자:
+        stereo_client: (TestClient, StereoService).
+        monkeypatch: 테스트 동안만 함수·설정을 바꾸는 도구 (pytest).
+    """
     client, stereo = stereo_client
     connect_stereo(client)
     state = wait_for_status(client, lambda s: (s["rig"]["pairing"] or {}).get("pairs", 0) > 0)
@@ -219,12 +270,26 @@ def test_status_shows_pairing_warning_when_right_frames_stop(stereo_client, monk
 
 @pytest.fixture
 def real_rig_client(cfgdir, tmp_path):
-    """실제 카메라용(fake=False) 서비스와 시리얼이 빠진 리그 설정 복사본을 준비한다 (리그는 열지 않는다)."""
+    """실제 카메라용(fake=False) 서비스와 시리얼이 빠진 리그 설정 복사본을 준비한다 (리그는 열지 않는다).
+
+    인자:
+        cfgdir: 시험용 설정 폴더.
+        tmp_path: 설정 복사본과 데이터를 둘 임시 폴더 (pytest).
+
+    반환:
+        (TestClient, StereoService) 를 내놓고, 테스트가 끝나면 서버를 닫는다 (yield).
+    """
     config = tmp_path / "config"
     shutil.copytree(cfgdir, config)
 
     def write(name, left, right):
-        """left/right 카메라 항목을 바꾼 리그 파일을 쓴다."""
+        """left/right 카메라 항목을 바꾼 리그 파일을 쓴다.
+
+        인자:
+            name: 리그 이름 (파일 이름).
+            left: 왼쪽 카메라에서 바꿀 항목 (dict).
+            right: 오른쪽 카메라에서 바꿀 항목 (dict).
+        """
         data = yaml.safe_load(yaml.safe_dump(TEST_RIG))
         data["rig"]["name"] = name
         data["rig"]["cameras"][0].update(left)
@@ -242,7 +307,11 @@ def real_rig_client(cfgdir, tmp_path):
 
 
 def test_real_rig_without_serials_cannot_connect(real_rig_client):
-    """시리얼(또는 IP)이 비었거나 같은 리그는 목록에서 설정 오류로 막히고, 연결해도 모노 카메라를 끊지 않는다."""
+    """시리얼(또는 IP)이 비었거나 같은 리그는 목록에서 설정 오류로 막히고, 연결해도 모노 카메라를 끊지 않는다.
+
+    인자:
+        real_rig_client: (TestClient, 실제 카메라용 StereoService).
+    """
     client, _ = real_rig_client
     rigs = {r["name"]: r for r in client.get("/api/stereo/rigs").json()["rigs"]}
     assert "시리얼" in rigs["no_serial"]["error"] and "왼쪽 / 오른쪽" in rigs["no_serial"]["error"]
@@ -257,7 +326,12 @@ def test_real_rig_without_serials_cannot_connect(real_rig_client):
 
 
 def test_fake_rig_may_leave_serials_empty(cfgdir, tmp_path):
-    """가짜 리그(--fake)는 시리얼이 없어도 연결할 수 있다 (연습용)."""
+    """가짜 리그(--fake)는 시리얼이 없어도 연결할 수 있다 (연습용).
+
+    인자:
+        cfgdir: 시험용 카메라와 리그를 추가한 설정 폴더.
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     config = tmp_path / "config"
     shutil.copytree(cfgdir, config)
     data = yaml.safe_load(yaml.safe_dump(TEST_RIG))
@@ -270,7 +344,11 @@ def test_fake_rig_may_leave_serials_empty(cfgdir, tmp_path):
 
 
 def test_start_asks_before_replacing_stopped_or_finished_session(stereo_client):
-    """모은 쌍이 있는 중지 세션과 끝난 세션은 확인(409) 없이 새 촬영으로 바뀌지 않는다."""
+    """모은 쌍이 있는 중지 세션과 끝난 세션은 확인(409) 없이 새 촬영으로 바뀌지 않는다.
+
+    인자:
+        stereo_client: (TestClient, StereoService).
+    """
     client, stereo = stereo_client
     connect_stereo(client)
     assert client.post("/api/stereo/session/start").status_code == 200
@@ -297,7 +375,11 @@ def test_start_asks_before_replacing_stopped_or_finished_session(stereo_client):
 
 
 def test_start_with_working_distance_range(stereo_client):
-    """직접 입력한 작업 거리로 가이드 거리가 정해지고, 잘못된 입력은 이유와 함께 거절된다."""
+    """직접 입력한 작업 거리로 가이드 거리가 정해지고, 잘못된 입력은 이유와 함께 거절된다.
+
+    인자:
+        stereo_client: (TestClient, StereoService).
+    """
     client, stereo = stereo_client
     connect_stereo(client)
     rig = client.get("/api/stereo/session/status").json()["rig"]
@@ -322,7 +404,12 @@ def test_start_with_working_distance_range(stereo_client):
 
 
 def test_recapture_needed_is_explained_and_not_saved(stereo_client, monkeypatch):
-    """재촬영이 필요한 계산 결과는 저장하지 않고, 이유와 다시 찍을 위치를 상태로 알려 준다."""
+    """재촬영이 필요한 계산 결과는 저장하지 않고, 이유와 다시 찍을 위치를 상태로 알려 준다.
+
+    인자:
+        stereo_client: (TestClient, StereoService).
+        monkeypatch: 테스트 동안만 함수·설정을 바꾸는 도구 (pytest).
+    """
     client, stereo = stereo_client
     connect_stereo(client)
     assert client.post("/api/stereo/session/start").status_code == 200
@@ -330,7 +417,11 @@ def test_recapture_needed_is_explained_and_not_saved(stereo_client, monkeypatch)
     session = stereo.session
 
     def needs_recapture():
-        """첫 목표를 재촬영 대상으로 되돌린 가짜 계산 결과를 돌려준다."""
+        """첫 목표를 재촬영 대상으로 되돌린 가짜 계산 결과를 돌려준다.
+
+        반환:
+            합격이지만 재촬영할 목표가 남은 계산 결과 흉내 객체.
+        """
         session.targets[0].done, session.targets[0].recapture = False, True
         return SimpleNamespace(result=SimpleNamespace(summary=lambda: {"baseline_mm": 384.0}),
                                passed=True, outlier=SimpleNamespace(removed=[]))
@@ -349,7 +440,11 @@ def test_recapture_needed_is_explained_and_not_saved(stereo_client, monkeypatch)
 
 
 def test_web_raw_pair_capture(stereo_client):
-    """웹에서 체커보드 없이 원본 쌍을 저장하고, 목록·미리보기를 읽고, 잘못된 요청은 거절한다."""
+    """웹에서 체커보드 없이 원본 쌍을 저장하고, 목록·미리보기를 읽고, 잘못된 요청은 거절한다.
+
+    인자:
+        stereo_client: (TestClient, StereoService).
+    """
     client, stereo = stereo_client
     body = {"scene_id": "scene_web", "pattern_state": "on", "notes": "웹 저장", "working_distance_mm": 1000,
             "target_ids": ["block_10mm"]}

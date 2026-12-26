@@ -23,7 +23,16 @@ INFO = {"sync_mode": "software",
 
 
 def make_pair(pair_id=1, seed=0, size=(64, 48)):
-    """무작위 무늬의 작은 컬러 프레임 쌍 (저장 후 비트 단위로 같은지 확인하기 위해 잡음을 넣는다)."""
+    """무작위 무늬의 작은 컬러 프레임 쌍 (저장 후 비트 단위로 같은지 확인하기 위해 잡음을 넣는다).
+
+    인자:
+        pair_id: 짝 번호.
+        seed: 무늬를 정하는 난수 시드 (같으면 같은 영상).
+        size: 영상 크기 (가로, 세로) px.
+
+    반환:
+        두 프레임의 수신 시각이 2 ms 다른 FramePair.
+    """
     rng = np.random.default_rng(seed)
     w, h = size
     return FramePair(pair_id=pair_id, left=rng.integers(0, 256, (h, w, 3), dtype=np.uint8),
@@ -33,7 +42,11 @@ def make_pair(pair_id=1, seed=0, size=(64, 48)):
 
 
 def test_save_is_lossless_and_documented(tmp_path):
-    """원본이 비트 단위로 같고, capture.yaml 에 필요한 항목이 모두 있으며, 파일이 읽기 전용이다."""
+    """원본이 비트 단위로 같고, capture.yaml 에 필요한 항목이 모두 있으며, 파일이 읽기 전용이다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     pair = make_pair()
     out = save_raw_pair(tmp_path, "scene_001", pair, INFO, rig_name="rig", working_distance_mm=1000,
                         target_ids=["wrench_01"], notes="광택 금속", projector_id="proj_A", max_pair_dt_ms=30)
@@ -60,7 +73,11 @@ def test_save_is_lossless_and_documented(tmp_path):
 
 
 def test_on_off_pair_and_repeats_never_overwrite(tmp_path):
-    """같은 장면에 패턴 ON/OFF 를 따로 저장하고, 같은 상태를 다시 찍으면 번호가 붙으며 덮어쓰지 않는다."""
+    """같은 장면에 패턴 ON/OFF 를 따로 저장하고, 같은 상태를 다시 찍으면 번호가 붙으며 덮어쓰지 않는다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     save_raw_pair(tmp_path, "s", make_pair(1, 1), INFO, rig_name="r", pattern_state="on")
     save_raw_pair(tmp_path, "s", make_pair(2, 2), INFO, rig_name="r", pattern_state="off")
     save_raw_pair(tmp_path, "s", make_pair(3, 3), INFO, rig_name="r", pattern_state="on")
@@ -75,7 +92,11 @@ def test_on_off_pair_and_repeats_never_overwrite(tmp_path):
 
 
 def test_empty_table_uses_separate_folder(tmp_path):
-    """빈 작업대 기준은 empty_table/<이름>/ 에 left_00, left_01 ... 로 저장한다."""
+    """빈 작업대 기준은 empty_table/<이름>/ 에 left_00, left_01 ... 로 저장한다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     for i in range(2):
         save_raw_pair(tmp_path, "table_001", make_pair(i + 1, i), INFO, rig_name="r", kind="empty_table",
                       pattern_state="off")
@@ -86,14 +107,23 @@ def test_empty_table_uses_separate_folder(tmp_path):
 
 @pytest.mark.parametrize("name", ["", "  ", "../x", "a/b", "a\\b", "..", "x" * 65, "scene."])
 def test_unsafe_scene_names_are_rejected(tmp_path, name):
-    """폴더 밖으로 나가거나 폴더 이름으로 쓸 수 없는 장면 이름은 저장 전에 거절한다."""
+    """폴더 밖으로 나가거나 폴더 이름으로 쓸 수 없는 장면 이름은 저장 전에 거절한다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+        name: 거절해야 하는 장면 이름.
+    """
     with pytest.raises(ValueError):
         save_raw_pair(tmp_path, name, make_pair(), INFO, rig_name="r")
     assert not list(tmp_path.rglob("*.png"))
 
 
 def test_bad_arguments_and_size_change(tmp_path):
-    """패턴 상태·종류·거리가 이상하거나 같은 장면에서 영상 크기가 달라지면 거절한다."""
+    """패턴 상태·종류·거리가 이상하거나 같은 장면에서 영상 크기가 달라지면 거절한다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     for kwargs in ({"pattern_state": "maybe"}, {"kind": "x"}, {"working_distance_mm": 5}):
         with pytest.raises(ValueError):
             save_raw_pair(tmp_path, "s", make_pair(), INFO, rig_name="r", **kwargs)
@@ -104,7 +134,11 @@ def test_bad_arguments_and_size_change(tmp_path):
 
 
 def test_calibration_is_recorded_copied_and_checked(tmp_path):
-    """저장된 보정 버전의 id·해시를 기록하고 사본을 두며, 변조된 결과는 거절한다."""
+    """저장된 보정 버전의 id·해시를 기록하고 사본을 두며, 변조된 결과는 거절한다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     results = tmp_path / "res"
     version = save_version(results, "rig", lambda d, ts: (d / "stereo.yaml").write_text("T: [1, 2, 3]\n", encoding="utf-8"))
     cal = calibration_reference(results, "rig")
@@ -123,18 +157,35 @@ def test_calibration_is_recorded_copied_and_checked(tmp_path):
 
 
 def _save_stereo_version(results, passed):
-    """시험용 스테레오 결과 버전 (report.json 의 passed 만 다르게)."""
+    """시험용 스테레오 결과 버전 (report.json 의 passed 만 다르게).
+
+    인자:
+        results: 결과 최상위 폴더.
+        passed: report.json 에 적을 합격 여부.
+
+    반환:
+        새로 만든 결과 버전 폴더 경로.
+    """
     import json
 
     def write(d, ts):
-        """결과 폴더에 시험용 stereo.yaml·report.json 을 쓴다 (d: 버전 폴더, ts: 시각 문자열)."""
+        """결과 폴더에 시험용 stereo.yaml·report.json 을 쓴다 (d: 버전 폴더, ts: 시각 문자열).
+
+        인자:
+            d: 새 결과 버전 폴더.
+            ts: 버전 시각 문자열 (쓰지 않는다).
+        """
         (d / "stereo.yaml").write_text(f"T: [1, 2, {int(passed)}]\n", encoding="utf-8")
         (d / "report.json").write_text(json.dumps({"passed": passed}), encoding="utf-8")
     return save_version(results, "rig", write)
 
 
 def test_failed_calibration_is_not_picked_silently(tmp_path):
-    """자동 선택은 합격 결과만 고르고, 모두 불합격이면 막고, 직접 지정한 불합격 결과는 경고와 함께 기록한다."""
+    """자동 선택은 합격 결과만 고르고, 모두 불합격이면 막고, 직접 지정한 불합격 결과는 경고와 함께 기록한다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     import time
     results = tmp_path / "res"
     bad = _save_stereo_version(results, False)
@@ -152,7 +203,11 @@ def test_failed_calibration_is_not_picked_silently(tmp_path):
 
 
 def test_file_lookup_blocks_path_tricks(tmp_path):
-    """미리보기용 파일 경로는 폴더 밖과 이상한 이름을 거부한다."""
+    """미리보기용 파일 경로는 폴더 밖과 이상한 이름을 거부한다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     save_raw_pair(tmp_path, "s", make_pair(), INFO, rig_name="r")
     assert pair_file_path(tmp_path, "scene", "s", "left_on.png").is_file()
     for args in (("scene", "s", "../capture.yaml"), ("scene", "..", "left_on.png"), ("other", "s", "left_on.png"),
@@ -164,7 +219,13 @@ def test_file_lookup_blocks_path_tricks(tmp_path):
 
 
 def test_cli_saves_on_and_off_pairs(tmp_path, cfgdir, monkeypatch):
-    """stereo-pairs --fake 가 작은 시험 리그로 ON/OFF 쌍을 저장한다."""
+    """stereo-pairs --fake 가 작은 시험 리그로 ON/OFF 쌍을 저장한다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+        cfgdir: 시험용 카메라와 리그를 추가한 설정 폴더.
+        monkeypatch: 테스트 동안만 함수·설정을 바꾸는 도구 (pytest).
+    """
     import app.stereo_cli as cli
     from core.fake_stereo import FakeStereoRig
     from core.rig import load_rig
@@ -185,11 +246,21 @@ def test_cli_saves_on_and_off_pairs(tmp_path, cfgdir, monkeypatch):
 
 @pytest.mark.parametrize("existing", ["new", "partial", "conflict"])
 def test_stereo_copy_preserves_manifest(tmp_path, existing):
-    """신규 사본과 예전 불완전 사본을 검증하고, 서로 다른 보정의 혼합을 막는다."""
+    """신규 사본과 예전 불완전 사본을 검증하고, 서로 다른 보정의 혼합을 막는다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+        existing: 이미 있는 보정 사본의 상태 (new / partial / conflict).
+    """
     results = tmp_path / "results"
 
     def write_files(folder, timestamp):
-        """결과 폴더에 이름만 적힌 시험용 파일 4개를 쓴다 (folder: 버전 폴더, timestamp: 시각 문자열)."""
+        """결과 폴더에 이름만 적힌 시험용 파일 4개를 쓴다 (folder: 버전 폴더, timestamp: 시각 문자열).
+
+        인자:
+            folder: 새 결과 버전 폴더.
+            timestamp: 버전 시각 문자열 (쓰지 않는다).
+        """
         for name in ("stereo.yaml", "report.json", "left.yaml", "right.yaml"):
             (folder / name).write_text(name, encoding="utf-8")
 

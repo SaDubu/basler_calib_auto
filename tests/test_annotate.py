@@ -91,7 +91,11 @@ def test_workflow_roles_and_states():
 
 
 def test_dataset_save_transition_export(tmp_path):
-    """사진 추가 → 라벨 저장(검사·작성자 기록) → 검수 → COCO 내보내기."""
+    """사진 추가 → 라벨 저장(검사·작성자 기록) → 검수 → COCO 내보내기.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     ds = _dataset(tmp_path)
     img = np.zeros((100, 120, 3), np.uint8)
     iid = ds.add_image(img, {"camera_serial": "S1"}, group="g1", name="a")
@@ -125,7 +129,11 @@ def test_dataset_save_transition_export(tmp_path):
 
 
 def test_user_store_and_tokens(tmp_path):
-    """사용자 추가(해시만 저장), 로그인 토큰, 위조·지운 사용자·역할 변경 거부."""
+    """사용자 추가(해시만 저장), 로그인 토큰, 위조·지운 사용자·역할 변경 거부.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     store = UserStore(tmp_path / "users.json")
     with pytest.raises(AuthError):
         store.add("kim", "short", "worker")
@@ -166,7 +174,11 @@ def ann_client(tmp_path):
 
 
 def test_multiview_capture_to_dataset_and_web_flow(ann_client):
-    """멀티 뷰 '데이터셋에 저장' → 라벨링 API 로 라벨 저장·검수·COCO 내보내기."""
+    """멀티 뷰 '데이터셋에 저장' → 라벨링 API 로 라벨 저장·검수·COCO 내보내기.
+
+    인자:
+        ann_client: (TestClient, AnnotationService, MultiViewService).
+    """
     client, ann, multi = ann_client
     assert client.post("/api/multi/capture", json={}).status_code == 400   # 연결 전
     ids = [d["id"] for d in practice_devices(3)]
@@ -208,7 +220,11 @@ def test_multiview_capture_to_dataset_and_web_flow(ann_client):
 
 
 def test_login_required_when_enabled(tmp_path):
-    """로그인을 켜면 API·WebSocket 은 쿠키가 필요하고, 역할에 따라 검수 동작이 막힌다."""
+    """로그인을 켜면 API·WebSocket 은 쿠키가 필요하고, 역할에 따라 검수 동작이 막힌다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     store = UserStore(tmp_path / "users.json")
     store.add("kim", "password1", "worker")
     store.add("park", "password2", "reviewer")
@@ -245,7 +261,11 @@ def test_login_required_when_enabled(tmp_path):
 
 
 def test_revision_conflict_blocks_silent_overwrite(tmp_path):
-    """연 뒤에 다른 사람이 먼저 저장했으면, 옛 저장 번호로 보낸 저장·동작은 거절된다 (말없이 덮어쓰지 않음)."""
+    """연 뒤에 다른 사람이 먼저 저장했으면, 옛 저장 번호로 보낸 저장·동작은 거절된다 (말없이 덮어쓰지 않음).
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     ds = _dataset(tmp_path)
     iid = ds.add_image(np.zeros((100, 120), np.uint8), {}, group="g", name="a")
     rev0 = ds.load(iid).revision
@@ -262,7 +282,11 @@ def test_revision_conflict_blocks_silent_overwrite(tmp_path):
 
 
 def test_people_rules_when_enforced(tmp_path):
-    """로그인을 켰을 때의 사람 구분: 작업자 지정, 자기 작업 승인 금지, 1차·2차 승인자 분리, 관리자 재배정."""
+    """로그인을 켰을 때의 사람 구분: 작업자 지정, 자기 작업 승인 금지, 1차·2차 승인자 분리, 관리자 재배정.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     ds = Dataset(tmp_path / "ds", load_schema("default"), enforce_people=True)
     iid = ds.add_image(np.zeros((100, 120), np.uint8), {}, group="g", name="a")
     ds.save_labels(iid, [BOX], "kim", "worker")
@@ -306,7 +330,11 @@ def test_people_rules_when_enforced(tmp_path):
 
 
 def test_web_conflict_409_and_people_rules(tmp_path):
-    """웹: 옛 저장 번호로 저장하면 409, 로그인을 켜면 남이 맡은 사진 저장이 막히고 관리자가 작업자를 바꾼다."""
+    """웹: 옛 저장 번호로 저장하면 409, 로그인을 켜면 남이 맡은 사진 저장이 막히고 관리자가 작업자를 바꾼다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     store = UserStore(tmp_path / "users.json")
     for name, role in (("kim", "worker"), ("lee", "worker"), ("boss", "admin")):
         store.add(name, "password1", role)
@@ -319,7 +347,12 @@ def test_web_conflict_409_and_people_rules(tmp_path):
     path = "/api/annotate/items/" + iid
 
     def login(client, name):
-        """다른 사용자로 다시 로그인한다."""
+        """다른 사용자로 다시 로그인한다.
+
+        인자:
+            client: 웹 시험 클라이언트 (TestClient).
+            name: 로그인할 사용자 이름.
+        """
         client.cookies.clear()
         assert client.post("/api/auth/login", json={"name": name, "password": "password1"}).status_code == 200
 
@@ -344,12 +377,21 @@ def test_web_conflict_409_and_people_rules(tmp_path):
 
 
 def test_coco_ids_stable_and_bad_entries_skipped(tmp_path):
-    """COCO image id 는 사진마다 고정되고, 정의에 없는 카테고리 라벨과 깨진 라벨 파일은 빼고 이유를 남긴다."""
+    """COCO image id 는 사진마다 고정되고, 정의에 없는 카테고리 라벨과 깨진 라벨 파일은 빼고 이유를 남긴다.
+
+    인자:
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
     ds = _dataset(tmp_path)
     img = np.zeros((100, 120), np.uint8)
 
     def finish(iid, labels):
-        """라벨을 달고 완료 상태까지 보낸다."""
+        """라벨을 달고 완료 상태까지 보낸다.
+
+        인자:
+            iid: 사진 ID ('<묶음>/<이름>').
+            labels: 달아 줄 라벨 목록.
+        """
         ds.save_labels(iid, labels, "kim", "worker")
         for act, who, role in (("submit", "kim", "worker"), ("approve1", "p", "reviewer"), ("approve2", "q", "reviewer")):
             ds.transition(iid, act, who, role)

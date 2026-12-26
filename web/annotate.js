@@ -24,7 +24,11 @@
 
   const canvas = $("#annCanvas");
   const ctx = canvas.getContext("2d");
+  // 라벨링 탭이 지금 보이는지 확인한다.
+  //   반환: 보이면 true
   const visible = () => $("#tab-annotate").classList.contains("active");
+  // 지금 연 사진의 라벨을 내가 고칠 수 있는지 확인한다.
+  //   반환: 고칠 수 있으면 true (연 사진이 없으면 false)
   const editable = () => !!(cur && cur.can_edit);
 
   // 사진 ID("묶음/이름")를 API 경로로 바꾼다.
@@ -158,6 +162,8 @@
   //   sh: 도형
   //   반환: 반올림한 새 도형
   function rounded(sh) {
+    // 숫자 하나를 소수 둘째 자리로 반올림한다.
+    //   v: 숫자 → 반환: 반올림한 숫자
     const r = (v) => Math.round(v * 100) / 100;
     if (sh.type === "bbox") return { type: "bbox", x: r(sh.x), y: r(sh.y), w: r(sh.w), h: r(sh.h) };
     const out = { ...sh, points: sh.points.map((p) => [r(p[0]), r(p[1]), ...p.slice(2)]) };

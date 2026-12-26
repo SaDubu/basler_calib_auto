@@ -2,6 +2,7 @@
 "use strict";
 
 // CSS 선택자로 요소 하나를 찾는다.
+//   s: CSS 선택자 → 반환: 처음 찾은 요소 (없으면 null)
 const $ = (s) => document.querySelector(s);
 // 서버에서 받은 글자를 HTML 에 넣기 전에 특수문자를 바꾼다 (화면 깨짐/스크립트 삽입 방지).
 //   v: 아무 값 → 반환: 안전한 문자열
@@ -256,6 +257,7 @@ function renderStatus(s) {
 // 장수가 같아도 사진이 바뀌면(재촬영) 다시 그린다.
 let lastCount = -1;
 let lastThumbKey = "";
+// 최근 찍은 사진 10장의 썸네일을 보여 주고, 새 사진이 늘면 카드를 잠깐 깜박인다 (목록이 그대로면 아무것도 하지 않음).
 //   sess: 상태의 session (captures = 찍은 사진 이름 목록)
 function renderThumbs(sess) {
   const n = sess.captures.length;
@@ -371,6 +373,8 @@ function errorChart(perView, thr, removed, label = "사진", unit = "장") {
   const pw = W - L - R, ph = H - T - B;
   const n = names.length + Object.keys(removed).length;
   const bw = pw / n;
+  // 오차 값을 그래프의 세로 위치로 바꾼다.
+  //   v: 오차 (px) → 반환: SVG y 좌표
   const y = (v) => T + ph - (v / ymax) * ph;
   // 막대 하나를 그린다 (x: 가로 위치, v: 값, cls: 색 구분 클래스, label: 아래 글자)
   const bar = (x, v, cls, label) => {
@@ -485,6 +489,8 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
   try { d = await api(listUrl); }
   catch (e) { box.innerHTML = `<h3>촬영 사진</h3><p class="note">${esc(e.message)}</p>`; return; }
   const items = d.items || [];
+  // 상태가 같은 사진 수를 센다.
+  //   st: 상태 이름 (used / holdout / removed) → 반환: 개수
   const count = (st) => items.filter((it) => it.status === st).length;
   const parts = [`사용 ${count("used")}`];
   if (count("holdout")) parts.push(`검증용 ${count("holdout")}`);
@@ -496,6 +502,8 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
     if (Array.isArray(e)) return `L ${fmt(e[0])} · R ${fmt(e[1])} px`;
     return typeof e === "number" ? `${fmt(e)} px` : "";
   };
+  // 사진 한 장의 축소 이미지 주소를 만든다.
+  //   it: 목록 항목, w: 가로 크기 (px) → 반환: URL 문자열
   const src = (it, w) => `${imgBase}/${encodeURIComponent(it.name)}?w=${w}`;
   const missing = !d.folder_found
     ? `<p class="note">⚠ 촬영 폴더를 찾지 못했습니다${d.folder ? `: <code>${esc(d.folder)}</code>` : " (결과에 폴더 경로가 없습니다)"}. 폴더를 옮기거나 지웠으면 사진을 볼 수 없습니다.</p>` : "";
@@ -517,6 +525,8 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
   if (recaptureUrl && d.folder_found) {
     const boxes = [...box.querySelectorAll(".pick input")];
     const go = box.querySelector(".go-recapture");
+    // 체크한 사진들의 이름을 모은다.
+    //   반환: 사진 이름 배열
     const picked = () => boxes.filter((b) => b.checked).map((b) => b.dataset.name);
     // 체크한 수에 맞춰 "다시 찍기" 버튼 글자와 사용 가능 여부를 바꾼다
     const refresh = () => {
@@ -527,6 +537,7 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
     box.querySelectorAll(".pick").forEach((el) => { el.onclick = (e) => e.stopPropagation(); });
     boxes.forEach((b) => { b.onchange = refresh; });
     // 오차 큰 순으로 고를 때 쓰는 값 (스테레오는 두 값 중 큰 쪽)
+    //   it: 목록 항목 → 반환: 오차 (px), 값이 없으면 -1
     const worst = (it) => {
       const e = it.error_px ?? it.removed_error_px;
       return Array.isArray(e) ? Math.max(...e) : (typeof e === "number" ? e : -1);
@@ -548,6 +559,7 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
     };
   }
   // i 번째 사진을 크게 보는 창을 연다
+  //   i: 목록에서의 사진 순서 (0 부터) → 반환: 없음 (볼 수 있는 사진이 없으면 아무것도 하지 않음)
   const open = (i) => {
     const shown = items.filter((it) => it.available);
     if (!shown.length) return;
@@ -564,6 +576,7 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
       ov.querySelector(".close").onclick = close;
     };
     // 크게 보기 창의 키 처리 (←/→ 넘기기, Esc 닫기)
+    //   e: 키 이벤트 → 반환: 없음
     const key = (e) => {
       if (e.key === "Escape") close();
       else if (e.key === "ArrowRight") { k = (k + 1) % shown.length; draw(); }
@@ -611,6 +624,7 @@ $("#btnProfile").onclick = async () => {
 
 // ------------------------------------------------------------------ 좌우 반전 (표시만)
 // 선택은 이 브라우저에 기억하고, 서버 영상에 적용되도록 알려준다.
+//   on: true 면 좌우 반전 → 반환: 없음 (실패하면 알림을 띄움)
 async function applyMirror(on) {
   try {
     await api("/api/display/mirror", { method: "POST", body: { mirror: on } });
