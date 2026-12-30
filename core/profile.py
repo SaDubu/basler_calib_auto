@@ -64,18 +64,18 @@ class LensSection:
 
 @dataclass
 class AcquisitionSection:
-    """프로파일 [acquisition]: 픽셀 포맷, 노출, 게인, 프레임 속도."""
+    """프로파일 [acquisition]: 픽셀 포맷, 노출, 게인. 프레임 속도는 파일에 적지 않는다."""
     pixel_format: str = "Mono8"  # 흑백: Mono8 / Mono12 / Mono12Packed, 컬러: BayerRG8 등 / RGB8 / BGR8
     exposure_us: float = 5000.0  # 노출 시간 (µs)
     gain_db: float = 0.0  # 게인 (dB)
-    frame_rate: float = 10.0  # 프레임 속도 (fps)
+    frame_rate: float = 10.0  # 지금 프레임 속도 (fps). 카메라를 열 때 자동으로 정해 넣는다 (core/frame_speed.py)
 
 
 @dataclass
 class GigESection:
     """프로파일 [gige]: 패킷 크기, 패킷 간 지연, 하트비트 타임아웃, 프레임 보관 시간."""
     packet_size: int = 1500  # GevSCPSPacketSize (점보 프레임이면 9000)
-    inter_packet_delay: int = 0  # GevSCPD (패킷 손실 시 올림)
+    inter_packet_delay: int = 0  # GevSCPD (틱). 프레임 속도와 함께 자동으로 정해 넣는다
     heartbeat_timeout_ms: int = 3000  # 연결 끊김 판정 시간 (ms)
     # 스트림 그래버 FrameRetention (ms): 한 프레임을 다 받기까지 기다리는 시간. 패킷 간 지연을 크게 주면
     # 한 프레임 전송에 200 ms(pylon 기본값) 넘게 걸려 모든 프레임이 실패로 처리되므로 넉넉히 둔다
@@ -171,6 +171,14 @@ class BoardSpec:
         grid = np.mgrid[0 : self.inner_cols, 0 : self.inner_rows].T.reshape(-1, 2)
         obj[:, :2] = grid * self.square_mm
         return obj
+
+    def label(self) -> str:
+        """사람이 읽는 보드 설명.
+
+        반환:
+            '안쪽 코너 9 × 6, 칸 25 mm' 형식의 문자열.
+        """
+        return f"안쪽 코너 {self.inner_cols} × {self.inner_rows}, 칸 {self.square_mm:g} mm"
 
     def to_dict(self) -> dict[str, Any]:
         """보드 사양을 dict 로.
@@ -367,12 +375,25 @@ def load_board(name: str | None = None, config_dir: Path = CONFIG_DIR) -> BoardS
         b = BoardSpec(name=name, **data)
     except TypeError as e:
         raise ProfileError(f"{path}: {e}") from e
-    if b.type != "checkerboard":
-        raise ProfileError(f"{path}: 현재는 checkerboard 만 지원합니다.")
-    if b.inner_cols < 3 or b.inner_rows < 3:
-        raise ProfileError(f"{path}: 내부 코너는 가로·세로 3 이상이어야 합니다.")
-    if b.inner_cols == b.inner_rows:
-        raise ProfileError(f"{path}: 가로·세로 코너 수가 같으면 방향이 모호합니다 (홀수 x 짝수 권장).")
-    if b.square_mm <= 0:
-        raise ProfileError(f"{path}: square_mm 는 양수여야 합니다.")
+    validate_board(b, str(path))
     return b
+
+
+def validate_board(b: BoardSpec, where: str) -> None:
+    """체커보드 사양이 쓸 수 있는 값인지 검사한다.
+
+    인자:
+        b: 검사할 보드 사양.
+        where: 오류 문구 앞에 붙일 위치 (파일 경로 등).
+
+    예외:
+        ProfileError: 체커보드가 아님, 코너 수가 3~50 밖이거나 가로세로가 같음, 칸 크기가 0 초과 1000 이하가 아님.
+    """
+    if b.type != "checkerboard":
+        raise ProfileError(f"{where}: 현재는 checkerboard 만 지원합니다.")
+    if not (3 <= b.inner_cols <= 50 and 3 <= b.inner_rows <= 50):
+        raise ProfileError(f"{where}: 안쪽 코너 수는 가로·세로 모두 3 ~ 50 이어야 합니다.")
+    if b.inner_cols == b.inner_rows:
+        raise ProfileError(f"{where}: 가로·세로 코너 수가 같으면 방향이 모호합니다 (홀수 x 짝수 권장).")
+    if not (0 < b.square_mm <= 1000):
+        raise ProfileError(f"{where}: 칸 크기는 0 mm 보다 크고 1000 mm 이하여야 합니다.")

@@ -29,17 +29,21 @@ calib/           캘리브레이션 알고리즘 (검출, 계산, 이상치 제�
                  화면 판정 view_check.py 는 모노·스테레오 공용, 스테레오는 stereo*.py
 app/cli.py       명령줄 도구 (스테레오 명령은 app/stereo_cli.py)
 app/server.py    웹 서버 (FastAPI): API 경로
-app/service.py   웹 서버의 중심: 카메라 단독 점유, 프레임 처리 스레드, 결과·프로파일 조회
+app/service.py   웹 서버의 중심: 카메라 단독 점유, 프레임 처리 스레드, 프로파일 선택. 나머지 일은 아래 객체에 맡긴다 (app/delegation.py)
+app/mono_results.py  모노 결과 조회·왜곡 보정 영상, app/acquisition.py 노출·게인, app/mono_view.py 화면 그리기
 app/session_controller.py  모노 가이드 촬영 세션 (시작·중지·다시 찍기·계산·저장), app/errors.py 웹 오류 종류
 app/multiview_*.py  멀티 뷰 (카메라 최대 8대 격자 화면), 격자 합성은 app/grid.py
 app/device_modes.py 모노·스테레오·멀티 뷰 사이 카메라 점유 전환
 app/camera_hub.py   카메라 한 대 연결·끊김·자동 재연결 (모노 서비스가 사용)
 app/mono_routes.py  모노 API 라우터 (스테레오·멀티 뷰도 각자 *_routes.py)
 app/annotate_*.py   라벨링 웹 API, app/auth*.py 로그인·역할
+app/modules.py      서버와 함께 켜고 끄는 모듈 목록 (모노·스테레오·멀티 뷰·MAVS). 새 모듈은 app/server.py 에서 등록
+app/model_*.py      3D 모델 조회 (MAVS 결과 폴더를 읽기만 함)
+app/modeling_*.py   MAVS 모델링 실행 (장면 목록·요청 큐·예열), 프로세스 연결은 app/mavs_process.py
 annotate/        라벨링 (카메라와 무관): 도형 shapes.py, 라벨 정의 schema.py, 작업·검수 workflow.py,
                  데이터셋 저장·COCO 내보내기 dataset.py
 config/labels/   라벨 카테고리·도형·추가 정보 정의
-web/             웹 화면 (HTML/CSS/JS, 빌드 도구 없음)
+web/             웹 화면 (HTML/CSS/JS, 빌드 도구 없음). web/vendor/three 는 three.js 0.188.0 (MIT)
 tests/           합성 이미지 테스트 (카메라 불필요)
 data/            캡처 이미지, 결과 (git 제외)
 ```
@@ -96,7 +100,7 @@ set PYLON_CAMEMU=1
 - **촬영 탭**: 카메라 선택 → 연결 → 촬영 시작. 영상 위 가이드는 OpenCV 창(`guided`)과 같다. 목표 장수가 차면 자동으로 캘리브레이션하고 결과를 저장한다. 건너뛰기 / 강제 촬영 / 지금 캘리브레이션 버튼.
 - **카메라 목록**: pylon 으로 찾은 실제 카메라 + `config/app.yaml` 의 `placeholder_cameras`(임시 항목, 기본은 비어 있음). 임시 항목을 고르면 합성 영상(가상의 손이 가이드를 따라감)이 나온다. `serve --fake` 로 실행하고 임시 항목이 없으면 '연습용 가상 카메라'(FAKE-0001) 하나가 나온다.
 - **결과 탭** (조회 전용): 버전 목록, K / 왜곡 계수 / RMS / 사진별 오차 그래프 / 제거된 사진 / 사용한 설정, 무결성(변경 감지) 표시. 할 수 있는 동작은 "이 버전을 사용"(`data/results/<시리얼>/active.json`), 다운로드(zip, calibration.yaml), 왜곡 보정 미리보기뿐이다. 수정/삭제 API 는 없다.
-- **설정 보기 탭**: 프로파일·보드·기준값 조회, 사용할 프로파일 선택 (값 수정은 YAML 파일에서).
+- **설정 탭**: 바꿀 수 있는 값은 노출·게인(카메라에 바로 적용해 보고 저장하면 `config/cameras/<이름>.yaml` 에 기록)와 체커보드의 안쪽 코너 수·칸 크기(저장하면 `config/boards/<이름>.yaml` 에 기록, 다음 촬영부터 적용). 파일의 주석은 그대로 남는다. 센서·렌즈·전송 사양과 합격 기준은 조회 전용이고 YAML 파일에서 고친다.
 - 서버 설정은 `config/app.yaml` 의 `server` (host, port, 영상 크기, JPEG 품질, 자동 연결).
 - 주요 API: `GET /api/camera/devices`, `POST /api/camera/connect`, `GET /api/stream.mjpg`, `POST /api/session/start|stop|skip|capture`, `POST /api/calibrate`, `WS /ws/status`, `GET /api/results`, `GET /api/results/{시리얼}/{버전}`. 전체 목록은 `http://localhost:8000/docs`.
 
@@ -122,7 +126,8 @@ set PYLON_CAMEMU=1
 
 웹: `python -m app.cli serve [--fake]` 후 **멀티 뷰** 탭. 카메라를 골라 연결하면 1 / 2 / 4 / 6 / 8 칸 격자로 보여준다
 (3대 → 4칸). 칸마다 자기 카메라 프로파일을 쓰고, 노출·게인은 지금 연결에만 바꿀 수 있다. 설정은 `config/app.yaml` 의 `multiview`.
-칸마다 따로 실행·정지하고, 실행 방식(연속 fps / 주기 촬영 / 수동 한 장 / 외부 신호)과 시작 지연을 다르게 줄 수 있다
+프레임 속도와 패킷 간 지연은 카메라 기종과 대수에 맞춰 프레임이 깨지지 않는 최대로 자동 설정된다 (모노·스테레오 포함, `core/frame_speed.py`).
+칸마다 따로 실행·정지하고, 실행 방식(연속 / 주기 촬영 / 수동 한 장 / 외부 신호)과 시작 지연을 다르게 줄 수 있다
 (각 칸 위 버튼, 칸 설정 → 실행). 트리거로 찍는 칸은 찍힐 때마다 데이터셋에 자동 저장할 수 있다.
 구조와 앞으로의 확장 계획은 `docs/EXTENSIBILITY.md`.
 
@@ -132,6 +137,32 @@ set PYLON_CAMEMU=1
 검수 요청 → 1차 승인 → 2차 승인(또는 반려) 순서로 검수한다. 완료된 사진은 COCO JSON 으로 내보낸다.
 라벨 정의는 `config/labels/default.yaml`, 저장 위치는 `data/dataset/`. 여러 사람이 쓸 때는
 `python -m app.cli user add 이름 --role worker|reviewer|admin` 으로 사용자를 만들고 `config/app.yaml` 의 `auth.enabled: true`.
+
+## 3D 모델 (MAVS 모델링과 결과 보기)
+
+**3D 모델** 탭에서 원본 장면과 설정을 고르고 **모델링 실행**을 누르면, 끝난 뒤 결과가 바로 열린다.
+
+- 장면은 스테레오 탭에서 저장한 원본 쌍(`data/mavs_data/sessions/`)과 MAVS 폴더의 `capture.yaml` 이 있는 폴더다.
+- 설정: **자동**은 실제 촬영이면 정밀, 합성 장면이면 기본. **정밀**은 공구 윤곽·곡면까지, **기본**은 반구·육면체·관통홀 판만.
+- 서버가 시작되면 MAVS 를 별도 프로세스(`python -m mavs worker`, MAVS 자신의 `.venv`)로 켜고 한 장면으로 예열한다.
+  다른 탭은 예열을 기다리지 않는다. 프로세스가 도중에 끝나면 다음 실행 때 다시 켠다. 서버를 끄면 함께 꺼진다.
+- 요청은 하나씩 차례로 처리하고 결과는 `<models.root>/web/<장면>_<날짜_시간>/` 에 새로 만든다.
+- 설정은 `config/app.yaml` 의 `modeling` (`enabled: false` 면 MAVS 를 켜지 않는다).
+- API: `GET /api/modeling` (상태·최근 작업), `GET /api/modeling/scenes`, `POST /api/modeling/jobs` `{"scene": ..., "preset": "auto"}`.
+
+명령줄로 만든 결과도 내보내면 같은 탭에 나온다.
+
+```bat
+:: MAVS 폴더에서 (step 은 python -m pip install -r requirements-cad.txt 설치 필요)
+python -m mavs export outputs\<결과 폴더> --format glb stl step
+```
+
+- 3D 화면 아래에 모델을 만든 좌우 원본 사진이 나온다. 누르면 크게 보고 원본 파일을 받을 수 있다. 웹에서 만든 결과는
+  `origin.json` 에 장면을 적어 두고, 기록이 없는 결과는 이름이 같은 장면이 하나일 때만 찾는다.
+  API: `GET /api/models/{모델}/originals`, `GET /api/models/{모델}/originals/left|right?w=1200` (`w` 를 빼면 원본 파일).
+- 회전·확대, 원본 색 / 물체별 색 / 측정·추정 구분 보기, 물체를 누르면 추정 치수와 STEP 받기.
+- 찾는 폴더는 `config/app.yaml` 의 `models.root` (기본 `../MAVS/outputs`, 아래 3단계까지). 바꾸면 서버를 다시 시작한다.
+- API: `GET /api/models`, `GET /api/models/{모델}`, `GET /api/models/{모델}/files/{파일}` (조회 전용, `scene.json` 에 적힌 파일만).
 
 ## 결과
 

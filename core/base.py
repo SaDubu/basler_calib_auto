@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 
 from .errors import CameraError, GrabError
+from .frame_speed import plan_speed
 from .profile import CameraProfile
 
 
@@ -95,7 +96,7 @@ class CameraBase(ABC):
 
     자식 클래스가 구현할 것: open, close, is_open, apply_profile, set_exposure, set_gain, set_roi,
     set_frame_rate, info, current_settings, grab, start_stream, stop_stream.
-    공통으로 제공: with 문, latest_frame, latest_frame_meta, is_streaming, incomplete_frames, stream_error.
+    공통으로 제공: with 문, use_max_speed (프레임 속도 자동), latest_frame, latest_frame_meta, is_streaming, incomplete_frames, stream_error.
     """
 
     def __init__(self, profile: CameraProfile):
@@ -110,6 +111,8 @@ class CameraBase(ABC):
         self._stream_stop = threading.Event()  # 스트림 스레드 종료 신호
         self.stream_error: str | None = None  # 스트림이 멈춘 이유 (케이블/전원 끊김 등). 정상이면 None
         self.incomplete_frames = 0  # 취득 실패(불완전 프레임) 수
+        self.link_share = 1  # 네트워크 포트를 함께 쓰는 카메라 수 (여러 대를 여는 쪽이 open() 전에 정한다)
+        self._link_fps: float | None = None  # 네트워크가 감당하는 속도 (use_max_speed 가 정함)
 
     # ------------------------------------------------------------------ with 문
     def __enter__(self):
@@ -237,18 +240,59 @@ class CameraBase(ABC):
 
     @abstractmethod
     def set_frame_rate(self, fps: float) -> None:
-        """프레임 속도를 바꾼다 (여러 대를 동시에 볼 때 네트워크·CPU 부담을 줄이는 데 쓴다).
+        """프레임 속도를 바꾼다. 보통은 직접 부르지 않고 use_max_speed 가 정하게 둔다.
 
         인자:
             fps: 프레임 속도 (fps).
         """
+
+    def use_max_speed(self) -> None:
+        """프레임이 깨지지 않는 가장 빠른 속도와 그에 맞는 패킷 간 지연을 건다 (카메라를 열 때 자동으로 부른다).
+        기종(영상 크기)과 link_share(포트를 함께 쓰는 대수)로 계산한다. 실제 속도는 profile.acquisition.frame_rate 에 남는다.
+        """
+        plan = plan_speed(self.profile, self.link_share)
+        self.set_inter_packet_delay(round(plan.packet_delay_ns / self.delay_tick_ns()))
+        self.set_frame_rate(plan.fps)
+        self._link_fps = plan.fps
+        self.refresh_frame_rate()
+
+    def refresh_frame_rate(self) -> None:
+        """지금 설정(노출 등)으로 실제로 나오는 속도를 프로파일에 다시 적는다. 노출을 바꾼 뒤에 부른다."""
+        if self._link_fps is None:
+            return
+        limit = self.max_frame_rate()
+        self.profile.acquisition.frame_rate = min(self._link_fps, limit) if limit else self._link_fps
+
+    def max_frame_rate(self) -> float | None:
+        """카메라가 지금 설정으로 낼 수 있는 최대 속도. 알 수 있는 카메라가 덮어쓴다.
+
+        반환:
+            fps. 모르면 None.
+        """
+        return None
+
+    def delay_tick_ns(self) -> float:
+        """패킷 간 지연 1 틱의 길이. 모델마다 다른 카메라가 덮어쓴다.
+
+        반환:
+            나노초 (기본: ace Classic 의 8 ns).
+        """
+        return 8.0
+
+    def setting_limits(self) -> dict[str, tuple[float, float]]:
+        """이 카메라가 지금 받아들이는 촬영 설정 범위. 범위를 알 수 있는 카메라가 덮어쓴다.
+
+        반환:
+            {'exposure_us' / 'gain_db': (최소, 최대)}. 모르는 항목은 뺀다 (기본: 빈 dict).
+        """
+        return {}
 
     def set_inter_packet_delay(self, ticks: int) -> None:  # noqa: B027 (GigE 가 아닌 카메라는 할 일이 없다)
         """GigE 패킷 간 지연(GevSCPD)을 바꾼다. 여러 대가 한 네트워크 카드를 나눠 쓸 때 전송 속도를 나눈다.
         GigE 가 아닌 카메라(가상 카메라 등)는 아무것도 하지 않는다.
 
         인자:
-            ticks: 패킷 간 지연 (카메라 틱, acA 는 1 틱 = 8 ns).
+            ticks: 패킷 간 지연 (카메라 틱, 1 틱의 길이는 delay_tick_ns).
         """
 
     @abstractmethod

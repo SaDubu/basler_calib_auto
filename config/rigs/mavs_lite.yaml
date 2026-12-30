@@ -16,10 +16,13 @@ rig:
   working_range_mm: [747, 1222]     # 측정 공간 깊이 범위 [가까움, 멂] (mm). 가이드 거리를 이 안에서 만든다
 
 sync:
-  mode: software                    # software / action / hardware  (처음에는 software. 배선·선 이름을 확인한 뒤 hardware 로)
-                                    #   software: 배선 없음, 정지 물체 캘리브레이션에는 충분
+  mode: action                      # software / software_trigger / action / hardware
+                                    #   action  : 이더넷 액션 커맨드 한 번으로 두 대를 함께 촬영 (배선 없음).
+                                    #             2026-12-28 a2A2048 실측: 좌우 수신 시각 차 평균 0.4 ms
                                     #   hardware: 왼쪽 카메라 출력선 → 오른쪽 카메라 입력선 (배선 1개)
-                                    #   action  : 이더넷 액션 커맨드 (카메라 지원 필요)
+                                    #   software: 각자 계속 찍고 가까운 프레임끼리 짝 (배선 없음, 정지 물체용)
+                                    # 배선한 뒤 하드웨어 트리거로 바꾸려면: ① 아래 hardware 의 선 이름을 배선과 맞추고
+                                    #   ② mode 를 hardware 로 바꾼 다음 ③ 서버를 다시 켠다. action 항목은 그대로 둬도 된다
   trigger_hz: 5                     # hardware/action 모드에서 PC 가 트리거를 보내는 주기 (Hz)
   max_pair_dt_ms: 30                # 짝으로 인정하는 최대 수신 시각 차 (ms). software 모드면 프레임 간격의 절반 정도
   hardware:
@@ -30,4 +33,4 @@ sync:
     device_key: 1
     group_key: 1
     group_mask: 0xFFFFFFFF
-    broadcast: 192.168.10.255       # 카메라 서브넷의 브로드캐스트 주소
+    broadcast: 192.168.10.255       # 카메라 서브넷의 브로드캐스트 주소. 카메라 IP 대역이 바뀌면 함께 고친다

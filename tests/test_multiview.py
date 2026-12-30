@@ -73,7 +73,7 @@ def test_practice_devices_up_to_eight():
 
 
 def test_multicamera_limits_and_partial_failure():
-    """최대 8대·중복 금지, 한 대가 열리지 않아도 나머지는 열리는지, 프레임 속도 상한."""
+    """최대 8대·중복 금지, 한 대가 열리지 않아도 나머지는 열리는지."""
     devs = practice_devices(8)
     with pytest.raises(CameraError):
         MultiCamera(devs + [dict(devs[0], id="placeholder:X9")])
@@ -82,12 +82,11 @@ def test_multicamera_limits_and_partial_failure():
     with pytest.raises(CameraError):
         MultiCamera([])
     bad = dict(devs[2], profile="없는프로파일")
-    group = MultiCamera([devs[0], devs[1], bad], max_fps=4)
+    group = MultiCamera([devs[0], devs[1], bad])
     try:
         group.open()
         assert [s.ok for s in group.slots] == [True, True, False]
         assert "없는프로파일" in group.slots[2].error
-        assert group.slots[0].profile.acquisition.frame_rate <= 4
         group.start_stream()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and min(group.frame_counts().values()) < 2:
@@ -110,43 +109,22 @@ def test_multicamera_limits_and_partial_failure():
         group.close()
 
 
-def test_value_for_count_table():
-    """카메라 수에 맞는 GigE 패킷 간 지연을 고르고, 없으면 더 작은 수의 값을 쓴다."""
-    from core.multi import value_for_count
-    table = {"1": 0, "2": 1500, 4: 4500}
-    assert value_for_count(None, 4) is None
-    assert value_for_count(table, 1) == 0
-    assert value_for_count(table, 3) == 1500
-    assert value_for_count(table, 8) == 4500
-    assert value_for_count({2: 1500}, 1) is None
-
-
-def test_multicamera_applies_value_for_count(monkeypatch):
-    """묶음 카메라 수에 맞는 패킷 간 지연이 열리는 모든 칸에 걸린다.
+def test_multicamera_opens_at_automatic_speed(monkeypatch):
+    """여는 대수에 맞는 자동 속도와 패킷 간 지연(정수 틱)이 모든 칸에 걸리고, 다시 연 칸에도 똑같이 걸린다.
 
     인자:
         monkeypatch: 테스트 동안만 함수·설정을 바꾸는 도구 (pytest).
     """
     applied: list[int] = []
-    monkeypatch.setattr(FakeCamera, "set_inter_packet_delay", lambda self, t: applied.append(t), raising=False)
-    group = MultiCamera(practice_devices(4), inter_packet_delay={1: 0, 2: 1500, 4: 4500})
+    monkeypatch.setattr(FakeCamera, "set_inter_packet_delay", lambda self, t: applied.append(t))
+    group = MultiCamera(practice_devices(4))
     try:
         group.open()
-        assert group.shared_delay == 4500
-        assert applied == [4500] * 4
+        group.open_slot(2)
+        assert applied == [4500] * 5 and all(isinstance(t, int) for t in applied)
+        assert [round(s.profile.acquisition.frame_rate, 1) for s in group.slots] == [5.0] * 4
     finally:
         group.close()
-
-
-def test_multiview_fps_limit_by_count():
-    """카메라 수별 프레임 속도 상한과 max_fps 중 작은 값을 쓴다."""
-    svc = MultiViewService(fake=True, max_fps=10)
-    svc.max_fps_by_count = {1: 14, 2: 10, 4: 5}
-    assert svc.fps_limit_for(1) == 10
-    assert svc.fps_limit_for(4) == 5
-    assert svc.fps_limit_for(8) == 5
-    svc.max_fps, svc.max_fps_by_count = None, None
-    assert svc.fps_limit_for(4) is None
 
 
 def test_multicamera_all_fail_raises():
@@ -167,7 +145,7 @@ def multi_client(tmp_path):
         (TestClient, MultiViewService) 를 내놓고, 테스트가 끝나면 서버를 닫는다 (yield).
     """
     mono = CalibService(fake=True, data_root=tmp_path, auto_connect=False)
-    multi = MultiViewService(fake=True, stream_width=640, max_fps=5, preview_fps=20)
+    multi = MultiViewService(fake=True, stream_width=640, preview_fps=20)
     with TestClient(create_app(mono, multiview_service=multi)) as client:
         yield client, multi
 
@@ -273,18 +251,18 @@ def test_multiview_mode_switch(multi_client):
 
 
 def test_multicamera_per_slot_run_control():
-    """칸마다 따로: 정지, 주기 촬영(시작 지연), 수동 한 장, 연속 fps, 잘못된 값 거부."""
+    """칸마다 따로: 정지, 주기 촬영(시작 지연), 수동 한 장, 연속, 잘못된 값 거부."""
     from core import RunSettings
-    group = MultiCamera(practice_devices(4), max_fps=10,
+    group = MultiCamera(practice_devices(4),
                         fake_kwargs_for=lambda i, d: {"board": load_board(), "seed": i})
     with group:
         group.start_stream()
         group.stop_slot(0)                                                     # 1번만 정지
         group.configure_slot(1, RunSettings(mode="interval", interval_s=0.2, delay_s=0.6))
         group.configure_slot(2, RunSettings(mode="manual"))
-        group.configure_slot(3, RunSettings(mode="continuous", fps=4))
+        group.configure_slot(3, RunSettings(mode="continuous"))
         assert [group.run_status(i).state for i in range(4)] == ["stopped", "waiting", "running", "running"]
-        assert group.slots[3].profile.acquisition.frame_rate == 4
+        assert group.run_status(3).text == "연속 5 fps"                        # 4대가 나눠 쓰는 자동 속도
         with pytest.raises(CameraError):
             group.trigger_slot(1)                                              # 시작 지연 중
         with pytest.raises(CameraError):
@@ -305,7 +283,7 @@ def test_multicamera_per_slot_run_control():
         time.sleep(0.4)
         assert group.slots[0].latest_frame()[0] > before[0]
         for bad in (RunSettings(mode="what"), RunSettings(mode="interval", interval_s=0.001),
-                    RunSettings(mode="continuous", autosave=True), RunSettings(fps=500),
+                    RunSettings(mode="continuous", autosave=True),
                     RunSettings(mode="hardware", line="Line9"), RunSettings(delay_s=-1)):
             with pytest.raises(CameraError):
                 group.configure_slot(0, bad)
@@ -320,7 +298,7 @@ def test_multiview_run_api_and_autosave(tmp_path):
     """
     from app.annotate_service import AnnotationService
     mono = CalibService(fake=True, data_root=tmp_path, auto_connect=False)
-    multi = MultiViewService(fake=True, stream_width=640, max_fps=5, preview_fps=20)
+    multi = MultiViewService(fake=True, stream_width=640, preview_fps=20)
     ann = AnnotationService(dataset_dir=tmp_path / "ds")
     with TestClient(create_app(mono, multiview_service=multi, annotation_service=ann)) as client:
         ids = [d["id"] for d in practice_devices(2)]
@@ -377,13 +355,12 @@ def test_run_modes_strategy():
         key, label = "test_burst", "시험"
         allows_autosave = False
 
-        def apply(self, cam, settings, fps_caps):
+        def apply(self, cam, settings):
             """소프트웨어 트리거.
 
             인자:
                 cam: 설정을 적용할 카메라.
                 settings: 칸의 실행 방식 값 (쓰지 않는다).
-                fps_caps: 프레임 속도 상한 목록 (쓰지 않는다).
             """
             cam.set_trigger("Software")
 

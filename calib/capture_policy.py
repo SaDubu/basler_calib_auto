@@ -22,7 +22,7 @@ import numpy as np
 
 from core.profile import BoardSpec, CameraProfile
 from .evaluate import OutlierReport, calibrate_with_outlier_removal
-from .guide import GuideTarget, generate_targets
+from .guide import GuideTarget, generate_targets, random_capture_order
 from .patterns import detect_checkerboard
 # 판정 데이터·판정기는 스테레오와 공유하므로 view_check.py 에 있다 (기존 import 경로 호환을 위해 다시 내보냄)
 from .view_check import DEFAULT_GUIDE_CFG, Check, Cues, FrameState, ViewChecker  # noqa: F401
@@ -62,7 +62,8 @@ class GuidedSession:
     다 모이면 이상치 제거까지 포함한 캘리브레이션을 한다. 화면(UI)과 분리되어 있다.
     """
     def __init__(self, profile: CameraProfile, board: BoardSpec, calib_cfg: dict,
-                 out_dir: str | Path, approx_K: np.ndarray | None = None):
+                 out_dir: str | Path, approx_K: np.ndarray | None = None,
+                 rng: np.random.Generator | None = None):
         """프로파일·보드·기준값으로 가이드 목표(3x3 위치 x 5포즈)를 만들고 촬영 폴더를 준비한다.
 
         인자:
@@ -71,6 +72,7 @@ class GuidedSession:
             calib_cfg: calibration.yaml 내용 (load_calibration_config()).
             out_dir: 사진과 session.json 을 저장할 폴더 (없으면 만든다).
             approx_K: 가이드·자세 추정용 카메라 행렬. None 이면 프로파일의 근사 행렬.
+            rng: 기울임 촬영 순서를 섞을 난수 생성기. None 이면 세션마다 새로 섞는다 (테스트에서는 시드를 고정).
 
         예외:
             ProfileError: 렌즈 초점거리가 없어 근사 행렬을 못 만들 때.
@@ -88,6 +90,8 @@ class GuidedSession:
             grid=(self.gcfg["grid_cols"], self.gcfg["grid_rows"]),
             tilt_deg=self.gcfg["tilt_deg"], board_fill=self.gcfg["board_fill"],
             distance_mm=self.gcfg.get("working_distance_mm"))
+        self.order = random_capture_order(  # 찍는 순서 (목표 id 목록: 정면 전부 → 기울임 무작위)
+            self.targets, rng if rng is not None else np.random.default_rng())
         cap = calib_cfg["capture"]
         self.target_images = int(cap["target_images"])  # 목표 촬영 장수 (도달하면 자동 계산)
         self.min_images = int(cap["min_images"])  # 캘리브레이션 최소 장수
@@ -153,10 +157,11 @@ class GuidedSession:
 
     # ------------------------------------------------------------------ 목표 관리
     def _advance(self) -> None:
-        """다음 목표를 고른다: 재촬영 요청이 먼저, 그 다음 아직 안 한 목표 순서대로."""
-        # 재촬영 요청이 있으면 먼저, 그 다음 아직 안 한 목표 순서대로
-        pending = [t for t in self.targets if t.recapture and not t.done]
-        pending += [t for t in self.targets if not t.done and not t.skipped and not t.recapture]
+        """다음 목표를 고른다: 재촬영 요청이 먼저, 그 다음 아직 안 한 목표를 찍는 순서(order)대로."""
+        by_id = {t.id: t for t in self.targets}
+        ordered = [by_id[i] for i in self.order]
+        pending = [t for t in ordered if t.recapture and not t.done]
+        pending += [t for t in ordered if not t.done and not t.skipped and not t.recapture]
         self.current = pending[0] if pending else None
         self.view.reset()
 
@@ -320,6 +325,7 @@ class GuidedSession:
     def _save_progress(self) -> None:
         """진행 상황과 촬영 목록을 촬영 폴더의 session.json 에 저장한다 (중단돼도 기록이 남게)."""
         data = self.progress()
+        data["order"] = self.order  # 이번 세션에서 섞은 촬영 순서 (목표 id)
         data["captures"] = [{"name": c["name"], "target_id": c["target_id"]} for c in self.captures]
         (self.out_dir / "session.json").write_text(json.dumps(data, ensure_ascii=False, indent=2),
                                                    encoding="utf-8")

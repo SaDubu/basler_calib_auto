@@ -20,13 +20,14 @@ from calib.raw_pairs import default_pairs_root, list_raw_pairs, pair_file_path, 
 from calib.simulate import SimulatedHand
 from calib.stereo_io import REPORT_FILE, save_stereo_result
 from calib.stereo_session import StereoSession
-from core import CONFIG_DIR, PROJECT_ROOT, ProfileError, load_app_config, load_board, load_calibration_config
+from core import CONFIG_DIR, PROJECT_ROOT, BoardSpec, ProfileError, load_app_config, load_board, load_calibration_config
 from core.fake_stereo import FakeStereoRig
 from core.rig import ROLES, FramePair, RigProfile, StereoRig, list_rigs, load_rig
 
 from .camera_hub import RECONNECT_INTERVAL_S
 from .service import (SESSION_CALIBRATING, SESSION_CAPTURING,
                       SESSION_DONE, SESSION_IDLE, SESSION_STOPPED, ConfirmRequired, ServiceError)
+from .settings_service import check_same_board
 from .stereo_draw import alignment_preview, stereo_render
 from .stereo_inputs import mono_intrinsics
 from .streaming import FramePublisher
@@ -53,16 +54,20 @@ def pairing_warning(stalled_s: float, counts: dict | None, sync_mode: str | None
     """
     if stalled_s < NO_PAIR_WARN_S:
         return None
-    trigger = ("트리거 모드(hardware/action)에서는 배선(주 카메라 출력선 → 보조 카메라 입력선·접지)과 선 이름 설정을 확인하세요. "
-               "배선 전이라면 리그 설정의 sync.mode 를 software 로 바꿔 먼저 시험하세요.")
-    soft = " 트리거 모드가 아니어도 케이블·PoE 전원·네트워크 대역폭(frame_rate)을 확인하세요."
+    trigger = ("하드웨어 트리거에서는 배선(주 카메라 출력선 → 보조 카메라 입력선·접지)과 선 이름 설정을 확인하세요. "
+               "배선 전이라면 리그 설정의 sync.mode 를 action 또는 software 로 바꿔 먼저 시험하세요.")
+    if sync_mode == "action":
+        trigger = ("네트워크 명령(action)이 카메라에 닿는지 확인하세요. 리그 설정의 sync.action.broadcast 가 "
+                   "카메라 IP 대역의 브로드캐스트 주소여야 합니다 (예: 192.168.10.255).")
+    soft = " 트리거 모드가 아니어도 케이블·PoE 전원·네트워크 연결을 확인하세요."
     names = {"left": "왼쪽", "right": "오른쪽"}
     counts = counts or {}
     missing = [names[r] for r in ("left", "right") if not counts.get(r)]
     if missing and sync_mode == "software_trigger":
         return ("·".join(missing) + " 카메라 영상이 없습니다. 소프트웨어 트리거 설정과 전원·네트워크를 확인하세요.")
     if len(missing) == 2:
-        return "두 카메라 모두 영상이 들어오지 않습니다. 카메라 전원·케이블·IP 설정을 확인하세요."
+        return ("두 카메라 모두 영상이 들어오지 않습니다. 카메라 전원·케이블·IP 설정을 확인하세요."
+                + (" " + trigger if sync_mode == "action" else ""))
     if missing:
         text = f"{missing[0]} 카메라 영상이 들어오지 않아 좌우 쌍을 만들 수 없습니다. "
         return text + (trigger if sync_mode in ("hardware", "action") else soft.strip())
@@ -272,6 +277,42 @@ class StereoService:
             raise ServiceError("스테레오 촬영을 먼저 중지하거나 계산이 끝날 때까지 기다려 주세요.")
         if self.session_state == SESSION_STOPPED and self.session and self.session.n_captured and not force:
             raise ConfirmRequired("계산하지 않은 스테레오 촬영 세션이 있습니다. 연결을 바꾸시겠습니까?")
+
+    def check_board_change(self, force: bool = False) -> None:
+        """지금 보드를 바꿔도 되는지 확인한다.
+
+        인자:
+            force: True 면 계산하지 않은 중지 세션이 있어도 통과.
+
+        예외:
+            ServiceError: 촬영·계산 중. ConfirmRequired: 계산하지 않은 쌍이 있는 중지 세션.
+        """
+        if self.session_state in (SESSION_CAPTURING, SESSION_CALIBRATING):
+            raise ServiceError("스테레오 촬영 중에는 체커보드 설정을 바꿀 수 없습니다. 촬영을 먼저 중지하세요.")
+        if self.session_state == SESSION_STOPPED and self.session and self.session.n_captured and not force:
+            raise ConfirmRequired("계산하지 않은 스테레오 촬영 세션이 있습니다. 체커보드 설정을 바꾸면 이 세션은 "
+                                  "화면에서 닫힙니다 (찍은 사진 파일은 남습니다).")
+
+    def set_board(self, board: BoardSpec, force: bool = False) -> None:
+        """사용할 체커보드 사양을 바꾼다. 연결된 리그는 그대로 두고 다음 촬영부터 쓴다.
+
+        인자:
+            board: 새 보드 사양.
+            force: True 면 계산하지 않은 중지 세션이 있어도 진행한다.
+
+        예외:
+            ServiceError, ConfirmRequired: check_board_change() 와 같다.
+        """
+        with self._operations:
+            self.check_board_change(force)
+            if self.session_state == SESSION_STOPPED:   # 이전 보드로 찍던 세션은 이어서 계산하지 못하게 닫는다
+                info = self._info
+                self._reset_session()
+                with self._lock:
+                    self._info = info   # 리그는 계속 연결되어 있으므로 카메라 정보는 남긴다
+            self.board = board
+            if isinstance(self.rig, FakeStereoRig):
+                self.rig.board = board
 
     def _open_rig(self, profile: RigProfile) -> None:
         """리그를 열고 실패하면 생성한 카메라를 모두 닫는다.
@@ -540,6 +581,7 @@ class StereoService:
         except (OSError, ValueError) as e:
             raise ServiceError(f"결과 리포트를 읽을 수 없습니다: {e}") from e
         meta = report.get("meta") or {}
+        check_same_board(meta.get("board"), self.board)
         serials = report.get("serials") or {}
         for role in ROLES:
             want, got = serials.get(role), str(self._info.get(role, {}).get("serial") or "")

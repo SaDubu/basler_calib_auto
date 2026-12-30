@@ -18,33 +18,26 @@ server:
 # 카메라 3대면 4칸, 5대면 6칸처럼 대수 이상인 가장 작은 칸 수를 자동으로 쓴다.
 multiview:
   stream_width: 1600            # 격자 화면 가로 크기 (px)
-  max_fps: 10                   # 멀티 뷰로 연 동안 카메라별 프레임 속도 상한 (fps). 0 이면 프로파일 값 그대로.
-                                # 여러 대가 한 네트워크 카드를 나눠 쓰면 낮출수록 패킷 손실·CPU 부담이 줄어든다
   preview_fps: 10               # 격자 화면 갱신 속도 상한 (fps)
-  # 여러 대가 한 1GbE 포트(패킷 1500)를 나눠 쓸 때 카메라 수별 설정. acA2500-14gm 풀해상도 Mono8 실측
-  # (2026-12-26, 결과: E:\project\snap_\docs\gige_bandwidth\README.md). 표에 없는 수는 그보다 작은 가장 큰 수의 값을 쓴다.
-  inter_packet_delay:           # 카메라 수: GevSCPD (틱, 1 틱 = 8 ns). 모든 칸에 같은 값을 건다
-    1: 0                        # 14.6 fps, 손실 0
-    2: 1500                     # 각 10 fps, 손실·재전송 0
-    3: 3000                     # 계산값 (미실측)
-    4: 4500                     # 각 5 fps, 30초 손실·재전송 0
-    5: 5500                     # 5대 이상은 계산값. 포트를 나누는 것을 권장
-    6: 7000
-    8: 9500
-  max_fps_by_count:             # 카메라 수: 프레임 속도 상한 (fps). max_fps 와 비교해 작은 값을 쓴다
-    1: 14
-    2: 10
-    3: 7
-    4: 5
-    5: 4
-    6: 3.3
-    8: 2.5
+  # 카메라 프레임 속도와 패킷 간 지연은 기종과 대수에 맞춰 자동으로 정한다 (core/frame_speed.py). 여기에 적는 값은 없다.
 
 # 라벨링 (웹 '라벨링' 탭). 멀티 뷰의 '데이터셋에 저장' 사진이 여기에 쌓인다.
 annotation:
   dataset_dir: dataset          # 데이터셋 폴더 (data_dir 기준, 절대 경로도 가능). 사진 images/<묶음>/<이름>.png + 같은 이름 .json
   schema: default               # 라벨 정의 config/labels/<이름>.yaml (카테고리·도형·속성)
   separate_people: true         # 로그인을 켰을 때: 다른 사람이 맡은 사진 고치기 금지, 자기 작업 승인 금지, 1차·2차 승인자 분리
+
+# 3D 모델 (웹 '3D 모델' 탭). 웹에서 모델링한 결과와 MAVS 에서 `python -m mavs export <결과폴더>` 로 내보낸 결과가 나온다.
+models:
+  root: ../MAVS/outputs         # MAVS 결과 폴더 (프로젝트 폴더 기준 상대 경로, 절대 경로도 가능)
+
+# MAVS 모델링 (웹 '3D 모델' 탭의 모델링 실행). 서버가 시작될 때 MAVS 프로세스를 켜고 예열해 둔다.
+# 예열은 뒤에서 진행하므로 다른 탭은 바로 쓸 수 있다. 프로세스는 서버가 켜져 있는 동안 GPU 메모리를 쓴다.
+modeling:
+  enabled: true                 # false 면 MAVS 를 켜지 않고 결과 보기만 한다
+  mavs_dir: ../MAVS             # MAVS 폴더 (프로젝트 폴더 기준 상대 경로, 절대 경로도 가능)
+  python: .venv/Scripts/python.exe        # MAVS 가상환경의 파이썬 (mavs_dir 기준). 이 프로그램의 가상환경과 다르다
+  warmup_scene: MAVS_laser_randomdot_01   # 예열에 쓸 장면 폴더 (mavs_dir 기준). 비우면 예열하지 않는다
 
 # 로그인과 역할 (작업자 worker / 검수자 reviewer / 관리자 admin)
 # false 면 로그인 없이 모두 관리자로 동작한다 (혼자 이 PC 에서 쓸 때).

@@ -42,7 +42,6 @@ class CaptureBody(BaseModel):
 class RunBody(BaseModel):
     """요청 본문: 칸 하나의 실행 방식 (빠진 항목은 지금 값 그대로)."""
     mode: str | None = None  # continuous / interval / manual / hardware
-    fps: float | None = None  # 연속 모드 fps (0 = 자동)
     interval_s: float | None = None  # 주기 촬영 간격 (초)
     delay_s: float | None = None  # 실행 뒤 시작까지 기다릴 시간 (초)
     line: str | None = None  # 외부 신호 입력선 (Line1 ...)
@@ -157,7 +156,7 @@ def multiview_router(multi, arbiter) -> APIRouter:
 
     @router.post("/api/multi/cameras/{index}/run")
     def set_run(index: int, body: RunBody):
-        """칸 하나의 실행 방식을 바꾼다 (연속/주기/수동/외부 신호, fps, 간격, 시작 지연, 자동 저장).
+        """칸 하나의 실행 방식을 바꾼다 (연속/주기/수동/외부 신호, 간격, 시작 지연, 자동 저장).
 
         인자:
             index: 칸 번호.

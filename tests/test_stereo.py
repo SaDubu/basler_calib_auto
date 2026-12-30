@@ -139,7 +139,7 @@ def test_rig_config_errors(cfgdir):
 def test_product_rig_config_loads():
     """제품 리그 설정(mavs_lite)과 컬러 카메라 프로파일이 읽힌다."""
     rig = load_rig("mavs_lite")
-    assert rig.sync.mode == "software" and rig.left.profile == "a2a2048-37gcbas"
+    assert rig.sync.mode == "action" and rig.left.profile == "a2a2048-37gcbas"
     prof = rig.camera_profile("left")
     assert prof.image_size == (2048, 1536)
     assert np.linalg.norm(rig.nominal_extrinsics()[1]) == pytest.approx(387)

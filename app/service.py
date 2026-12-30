@@ -1,4 +1,10 @@
-"""웹 서버용 캘리브레이션 서비스 (카메라 단독 점유 + 가이드 세션 + 결과 관리).
+"""웹 서버용 캘리브레이션 서비스 (카메라 단독 점유 + 프레임 처리 스레드 + 아래 객체들의 조립).
+
+    CameraHub           카메라 연결·자동 재연결     app/camera_hub.py
+    SessionController   가이드 촬영 세션·계산·저장  app/session_controller.py
+    AcquisitionControl  노출·게인·프레임 속도       app/acquisition.py
+    ResultViewer        결과 조회·왜곡 보정 영상    app/mono_results.py
+    draw_*              촬영 중이 아닐 때의 화면    app/mono_view.py
 
 카메라는 이 서비스 하나만 연다 (core.open_camera). 여러 브라우저는 같은 프레임(JPEG)을 공유한다.
 판정 로직은 calib.capture_policy.GuidedSession, 화면 그림은 app.guided.render 를 그대로 쓴다
@@ -14,30 +20,28 @@
 """
 from __future__ import annotations
 
-import copy
 import logging
 import re
 import threading
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
 
-from calib import ResultIntegrityError
 from calib.repository import MonoResultRepository
-from calib.capture_policy import FrameState, GuidedSession
 from calib.guide import generate_targets
-from calib.patterns import detect_checkerboard
-from core import (CONFIG_DIR, PROJECT_ROOT, FakeCamera, ProfileError, discover_cameras,
-                  list_profiles, load_app_config, load_board, load_calibration_config, load_profile)
+from core import (CONFIG_DIR, PROJECT_ROOT, BoardSpec, FakeCamera, ProfileError, discover_cameras, list_profiles,
+                  load_app_config, load_board, load_calibration_config, load_profile)
+from .acquisition import AcquisitionControl
 from .camera_hub import RECONNECT_INTERVAL_S, CameraHub
+from .delegation import Delegated
 from .errors import ConfirmRequired, ConflictError, ServiceError
 from .session_controller import (SESSION_CALIBRATING, SESSION_CAPTURING, SESSION_DONE, SESSION_IDLE, SESSION_STOPPED,
                                  SessionController)
-from .guided import GREEN, TEAL, render
+from .guided import render
+from .mono_results import ResultViewer
+from .mono_view import draw_done_panel, draw_no_camera, draw_preview
 from .streaming import FramePublisher
-from .ui_text import draw_texts
 
 log = logging.getLogger(__name__)
 
@@ -80,7 +84,8 @@ class CalibService:
         self.results_root = self.data_root / "results"  # 결과 폴더 (data/results)
         self.results_repo = MonoResultRepository(self.results_root)  # 결과 저장소 (목록·경로·읽기·사용 버전)
         self.stream_width = stream_width  # 웹 영상 가로 크기 (px)
-        self.pub: FramePublisher[np.ndarray] = FramePublisher(jpeg_quality)
+        self.pub: FramePublisher[np.ndarray] = FramePublisher(jpeg_quality)  # 화면 JPEG·원본 프레임 공개
+        self.result_view = ResultViewer(self.results_repo, self.pub)  # 결과 조회·왜곡 보정 미리보기
         self.fake_speed = fake_speed  # 가상의 손 속도
         self.display_mirror = False  # True: 웹 영상을 좌우 반전해 보여줌 (저장 이미지·계산은 그대로)
 
@@ -95,198 +100,53 @@ class CalibService:
         self._stop = threading.Event()  # 처리 스레드 종료 신호
 
         self.sessions = SessionController(self)  # 가이드 촬영 세션 (시작·중지·다시 찍기·계산·저장)
+        self.acquisition = AcquisitionControl(self)  # 촬영 설정 (노출·게인·프레임 속도)
         self._fake_idle_pose = None  # 세션이 없을 때 보드를 둘 자세
 
-    # ================================================================== 세션 상태 (SessionController 에 맡김)
-    @property
-    def session(self) -> GuidedSession | None:
-        """현재(또는 마지막) 가이드 세션 (SessionController 의 값).
-
-        반환:
-            값.
-        """
-        return self.sessions.session
-
-    @session.setter
-    def session(self, value: GuidedSession | None) -> None:
-        """현재(또는 마지막) 가이드 세션를 바꾼다 (SessionController 의 값).
-
-        인자:
-            value: 새 값.
-        """
-        self.sessions.session = value
-
-    @property
-    def session_state(self) -> str:
-        """세션 단계 (idle / capturing / calibrating / done / stopped) (SessionController 의 값).
-
-        반환:
-            값.
-        """
-        return self.sessions.session_state
-
-    @session_state.setter
-    def session_state(self, value: str) -> None:
-        """세션 단계 (idle / capturing / calibrating / done / stopped)를 바꾼다 (SessionController 의 값).
-
-        인자:
-            value: 새 값.
-        """
-        self.sessions.session_state = value
-
-    @property
-    def session_distance_mm(self) -> float | None:
-        """현재 세션의 가이드 작업 거리 (mm) (SessionController 의 값).
-
-        반환:
-            값.
-        """
-        return self.sessions.session_distance_mm
-
-    @session_distance_mm.setter
-    def session_distance_mm(self, value: float | None) -> None:
-        """현재 세션의 가이드 작업 거리 (mm)를 바꾼다 (SessionController 의 값).
-
-        인자:
-            value: 새 값.
-        """
-        self.sessions.session_distance_mm = value
-
-    @property
-    def session_started(self) -> str | None:
-        """세션 시작 시각 (ISO 문자열) (SessionController 의 값).
-
-        반환:
-            값.
-        """
-        return self.sessions.session_started
-
-    @session_started.setter
-    def session_started(self, value: str | None) -> None:
-        """세션 시작 시각 (ISO 문자열)를 바꾼다 (SessionController 의 값).
-
-        인자:
-            value: 새 값.
-        """
-        self.sessions.session_started = value
-
-    @property
-    def session_recapture(self) -> dict[str, Any] | None:
-        """골라서 다시 찍기 정보 (SessionController 의 값).
-
-        반환:
-            값.
-        """
-        return self.sessions.session_recapture
-
-    @session_recapture.setter
-    def session_recapture(self, value: dict[str, Any] | None) -> None:
-        """골라서 다시 찍기 정보를 바꾼다 (SessionController 의 값).
-
-        인자:
-            value: 새 값.
-        """
-        self.sessions.session_recapture = value
-
-    @property
-    def last_state(self) -> FrameState | None:
-        """마지막 프레임 판정 결과 (SessionController 의 값).
-
-        반환:
-            값.
-        """
-        return self.sessions.last_state
-
-    @last_state.setter
-    def last_state(self, value: FrameState | None) -> None:
-        """마지막 프레임 판정 결과를 바꾼다 (SessionController 의 값).
-
-        인자:
-            value: 새 값.
-        """
-        self.sessions.last_state = value
-
-    @property
-    def last_calibration(self) -> dict[str, Any] | None:
-        """마지막 계산 요약 (SessionController 의 값).
-
-        반환:
-            값.
-        """
-        return self.sessions.last_calibration
-
-    @last_calibration.setter
-    def last_calibration(self, value: dict[str, Any] | None) -> None:
-        """마지막 계산 요약를 바꾼다 (SessionController 의 값).
-
-        인자:
-            value: 새 값.
-        """
-        self.sessions.last_calibration = value
-
-    @property
-    def _fake_hand(self) -> Any:
-        """임시 카메라 세션의 가상의 손 (SessionController 의 값).
-
-        반환:
-            값.
-        """
-        return self.sessions._fake_hand
-
-    @_fake_hand.setter
-    def _fake_hand(self, value: Any) -> None:
-        """임시 카메라 세션의 가상의 손를 바꾼다 (SessionController 의 값).
-
-        인자:
-            value: 새 값.
-        """
-        self.sessions._fake_hand = value
-
-    # ================================================================== 연결 상태 (CameraHub 에 맡김)
-    @property
-    def cam(self):
-        """열린 카메라 (Camera / FakeCamera). 연결 안 됐으면 None.
-
-        반환:
-            카메라 객체 또는 None.
-        """
-        return self.hub.cam
-
-    @property
-    def device(self) -> dict[str, Any] | None:
-        """연결된(또는 연결 시도한) 장치.
-
-        반환:
-            장치 dict 또는 None.
-        """
-        return self.hub.device
-
-    @property
-    def camera_error(self) -> str | None:
-        """마지막 연결 실패·끊김 이유.
-
-        반환:
-            이유 문자열 또는 None.
-        """
-        return self.hub.error
-
-    @camera_error.setter
-    def camera_error(self, value: str | None) -> None:
-        """연결 오류 문구를 바꾼다.
-
-        인자:
-            value: 새 문구 (None 이면 지움).
-        """
-        self.hub.error = value
-
-    @property
-    def _cam_info(self) -> dict[str, Any]:
-        """카메라 정보 캐시 (모델, 시리얼 등).
-
-        반환:
-            정보 dict.
-        """
-        return self.hub.info
+    # ================================================================== 안쪽 객체에 맡긴 것 (웹 API 와 다른 서비스가 쓰는 이름)
+    # 가이드 촬영 세션의 상태 → SessionController (app/session_controller.py)
+    session = Delegated("sessions")               # 현재(또는 마지막) GuidedSession 또는 None
+    session_state = Delegated("sessions")         # 단계: idle / capturing / calibrating / done / stopped
+    session_distance_mm = Delegated("sessions")   # 가이드 작업 거리 (mm 또는 None)
+    session_started = Delegated("sessions")       # 세션 시작 시각 (ISO 문자열)
+    session_recapture = Delegated("sessions")     # 골라서 다시 찍기 정보 또는 None
+    last_state = Delegated("sessions")            # 마지막 프레임 판정 (FrameState)
+    last_calibration = Delegated("sessions")      # 마지막 계산 요약 (rms, coverage, passed, saved ...)
+    _fake_hand = Delegated("sessions")            # 임시 카메라 세션의 가상의 손
+    # 가이드 촬영 세션의 동작 → SessionController. 모두 status() 결과를 돌려준다 (min_distance_mm, session_image 제외)
+    start_session = Delegated("sessions")         # (distance_mm=None) 새 촬영 시작
+    start_recapture = Delegated("sessions")       # (serial, version, names, distance_mm=None) 고른 사진만 다시 찍기
+    stop_session = Delegated("sessions")          # () 촬영 중지
+    set_guide_distance = Delegated("sessions")    # (distance_mm) 촬영 중 작업 거리 바꾸기
+    skip = Delegated("sessions")                  # () 현재 목표 건너뛰기
+    force_capture = Delegated("sessions")         # () 지금 프레임을 강제로 저장
+    calibrate_now = Delegated("sessions")         # (wait=False) 지금까지 찍은 사진으로 계산
+    min_distance_mm = Delegated("sessions")       # () 최소 작업 거리 (mm 또는 None)
+    session_image = Delegated("sessions")         # (name) 세션 사진 파일 경로
+    # 카메라 연결 → CameraHub (app/camera_hub.py)
+    cam = Delegated("hub")                        # 열린 카메라 (Camera / FakeCamera) 또는 None
+    device = Delegated("hub")                     # 연결된(또는 연결 시도한) 장치 dict 또는 None
+    camera_error = Delegated("hub", "error")      # 마지막 연결 실패·끊김 이유 또는 None
+    _cam_info = Delegated("hub", "info")          # 카메라 정보 캐시 (모델, 시리얼 등)
+    _camera_settings = Delegated("hub", "settings")   # () 실제 적용된 설정값 (결과 파일에 기록)
+    # 화면·프레임 제공 → FramePublisher (app/streaming.py)
+    latest_jpeg = Delegated("pub")                # () → (프레임 번호, 최신 JPEG)
+    wait_jpeg = Delegated("pub")                  # (after_id, timeout=2.0) 새 JPEG 를 기다린다
+    latest_raw = Delegated("pub")                 # () → 최신 원본 프레임 또는 None
+    _publish = Delegated("pub", "publish")        # (화면용 이미지, 원본) JPEG 로 바꿔 공개
+    _set_banner = Delegated("pub", "set_banner")  # (한국어, 영어, 초) 화면 아래 안내 문구
+    # 촬영 설정 → AcquisitionControl (app/acquisition.py)
+    acquisition_status = Delegated("acquisition", "status")   # () 지금 값과 허용 범위
+    try_acquisition = Delegated("acquisition", "try_values")  # (values) 카메라에만 적용
+    save_acquisition = Delegated("acquisition", "save")       # (name, values) 프로파일 파일에도 저장
+    # 결과 조회와 왜곡 보정 미리보기 → ResultViewer (app/mono_results.py)
+    results = Delegated("result_view", "rows")                # () 결과 버전 목록
+    result_path = Delegated("result_view", "path")            # (serial, version) 버전 폴더 경로
+    result_detail = Delegated("result_view", "detail")        # (serial, version) 상세
+    activate_result = Delegated("result_view", "activate")    # (serial, version) 사용할 버전으로 지정
+    undistort_preview = Delegated("result_view")              # (serial, version, width=1100) 편 사진 한 장 (JPEG)
+    check_undistort = Delegated("result_view")                # (serial, version) 펼 수 있는지 확인
+    undistort_live = Delegated("result_view")                 # (serial, version, after_id, width=1100) 실시간 영상
 
     # ================================================================== 시작 / 종료
     def start(self) -> None:
@@ -436,15 +296,12 @@ class CalibService:
             profile: 강제로 쓸 프로파일 (프로파일 선택 시). None 이면 장치에 맞는 것.
         """
         def prepare(cam, prof) -> None:
-            """열기 직전: 서비스 프로파일을 바꾸고, 가상 카메라는 조금 빠르게 (가상의 손 움직임용).
+            """열기 직전: 서비스 프로파일을 바꾼다.
 
             인자:
                 cam: 열 카메라 객체.
                 prof: 적용할 프로파일.
             """
-            if isinstance(cam, FakeCamera):   # 결과 기록용 프로파일은 그대로, 카메라 쪽 복사본만 빠르게
-                cam.profile = copy.deepcopy(prof)
-                cam.profile.acquisition.frame_rate = min(prof.acquisition.frame_rate * 2, 20.0)
             self.profile, self.profile_name = prof, prof.name
             self._fake_idle_pose = None
 
@@ -559,7 +416,7 @@ class CalibService:
             if sess is None or self.session_state != SESSION_CAPTURING:
                 vis = self._preview(frame, banner)
                 if self.session_state == SESSION_DONE and self.last_calibration:
-                    vis = self._done_panel(vis, self.last_calibration)
+                    vis = draw_done_panel(vis, self.last_calibration)
                 return vis
             st = sess.feed(frame)
             self.last_state = st
@@ -567,13 +424,13 @@ class CalibService:
                 self._set_banner(f"촬영 완료: {st.captured}", f"Captured: {st.captured}", 1.5)
             if sess.should_auto_calibrate():
                 sess.mark_auto_calibrated()
-                self._start_calibration()
+                self.sessions._start_calibration()
             banner = self.pub.current_banner()
             return render(frame, st, sess, self.stream_width / frame.shape[1], banner,
                           show_keys=False, mirror=self.display_mirror)
 
     def _preview(self, frame: np.ndarray, banner: tuple[str, str] | None) -> np.ndarray:
-        """세션이 없을 때: 검출된 보드만 표시.
+        """세션이 없을 때의 화면: 검출된 보드만 표시한다 (지금 설정으로 draw_preview 를 부른다).
 
         인자:
             frame: 카메라 원본 프레임 (흑백 (H,W) 또는 컬러 (H,W,3) BGR uint8, 크기 = 센서 해상도).
@@ -582,213 +439,17 @@ class CalibService:
         반환:
             화면용 BGR 이미지.
         """
-        scale = self.stream_width / frame.shape[1]
-        vis = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        vis = cv2.cvtColor(vis, cv2.COLOR_GRAY2BGR) if vis.ndim == 2 else vis
-        ps = float(self.calib_cfg.get("detection", {}).get("preview_scale", 0.3))
-        det = detect_checkerboard(frame, self.board, scale=min(1.0, max(ps, 800 / frame.shape[1])),
-                                  accurate=False)
-        texts = []
-        if det is not None:
-            cv2.polylines(vis, [(det.outline * scale).astype(np.int32)], True, TEAL, 3, cv2.LINE_AA)
-            texts.append(("보드 검출됨", "Board detected", (12, 12), GREEN, 20))
-        else:
-            texts.append(("보드 없음", "No board", (12, 12), (150, 150, 150), 20))
-        if self.display_mirror:   # 윤곽선까지 그린 뒤 뒤집고, 글자는 그 위에 새로 그린다
-            vis = np.ascontiguousarray(vis[:, ::-1])
-        if banner:
-            texts.append((banner[0], banner[1], (12, vis.shape[0] - 50), GREEN, 24))
-        return draw_texts(vis, texts)
-
-    def _done_panel(self, vis: np.ndarray, cal: dict) -> np.ndarray:
-        """캘리브레이션이 끝났을 때 영상 가운데에 결과 요약 상자를 그린다 (다음 세션을 시작할 때까지).
-
-        인자:
-            vis: 화면용 BGR 이미지 (축소된 크기).
-            cal: last_calibration dict (rms, coverage, n_images, passed, saved).
-
-        반환:
-            상자를 그린 BGR 이미지.
-        """
-        H, W = vis.shape[:2]
-        bw, bh = min(620, W - 40), 150
-        x0, y0 = (W - bw) // 2, (H - bh) // 2
-        ov = vis.copy()
-        cv2.rectangle(ov, (x0, y0), (x0 + bw, y0 + bh), (20, 20, 20), -1)
-        vis = cv2.addWeighted(ov, 0.8, vis, 0.2, 0)
-        color = GREEN if cal.get("passed") else (80, 80, 230)
-        cv2.rectangle(vis, (x0, y0), (x0 + bw, y0 + bh), color, 3)
-        ok_ko = "합격" if cal.get("passed") else "불합격"
-        saved = cal.get("saved") or {}
-        return draw_texts(vis, [
-            (f"캘리브레이션 완료 · {ok_ko}", f"Calibration done: {'PASS' if cal.get('passed') else 'FAIL'}",
-             (x0 + 24, y0 + 18), color, 30),
-            (f"RMS {cal.get('rms', 0):.3f} px · 사진 {cal.get('n_images')}장 · 커버리지 {cal.get('coverage', 0):.0%}",
-             f"RMS {cal.get('rms', 0):.3f}px, {cal.get('n_images')} images", (x0 + 24, y0 + 66), (240, 240, 240), 22),
-            (f"저장: {saved.get('serial', '')}/{saved.get('version', '')} · 결과 탭에서 자세히 보기",
-             "Saved. See the Results tab.", (x0 + 24, y0 + 106), (200, 200, 200), 18),
-        ])
+        scale = float(self.calib_cfg.get("detection", {}).get("preview_scale", 0.3))
+        return draw_preview(frame, self.board, self.stream_width, scale, banner, self.display_mirror)
 
     def _placeholder(self) -> np.ndarray:
-        """카메라가 없을 때 보여줄 안내 화면.
+        """카메라가 없을 때 보여줄 안내 화면 (현재 프로파일의 화면 비율로).
 
         반환:
             BGR 안내 이미지.
         """
-        w = self.stream_width
-        h = int(w * self.profile.sensor.height / self.profile.sensor.width)
-        vis = np.full((h, w, 3), 40, np.uint8)
-        msg = self.camera_error or "오른쪽 '카메라' 에서 카메라를 선택하고 연결하세요."
-        title = "카메라에 연결하지 못했습니다" if self.camera_error else "카메라가 연결되어 있지 않습니다"
-        return draw_texts(vis, [(title, "Camera not connected", (20, 20),
-                                 (80, 80, 230), 26),
-                                (msg[:90], msg[:90], (20, 64), (200, 200, 200), 16)])
-
-    def _publish(self, vis: np.ndarray, raw: np.ndarray | None) -> None:
-        """화면을 JPEG 로 인코딩해 보관하고 기다리는 쪽(스트림)에 알린다. 원본 프레임도 보관한다 (왜곡 보정 미리보기용).
-
-        인자:
-            vis: 화면용 BGR 이미지 (축소된 크기).
-            raw: 원본 프레임 (없으면 None, 이전 값 유지).
-        """
-        self.pub.publish(vis, raw)
-
-    def _set_banner(self, ko: str, en: str, seconds: float) -> None:
-        """화면 아래 안내 문구를 정해진 시간 동안 띄운다.
-
-        인자:
-            ko: 한국어 문구.
-            en: 영어 문구 (한글 글꼴이 없을 때).
-            seconds: 보여줄 시간 (초).
-        """
-        self.pub.set_banner(ko, en, seconds)
-
-    # ================================================================== 프레임 제공
-    def latest_jpeg(self) -> tuple[int, bytes | None]:
-        """(프레임 번호, 최신 JPEG).
-
-        반환:
-            (번호, JPEG 바이트 또는 None).
-        """
-        return self.pub.latest_jpeg()
-
-    def wait_jpeg(self, after_id: int, timeout: float = 2.0) -> tuple[int, bytes | None]:
-        """after_id 와 다른 새 JPEG 가 나올 때까지 기다린다 (timeout 초).
-
-        인자:
-            after_id: 마지막으로 받은 JPEG 번호.
-            timeout: 최대 대기 시간 (초).
-
-        반환:
-            (번호, JPEG 바이트). 시간이 지나면 그때의 최신 값.
-        """
-        return self.pub.wait_jpeg(after_id, timeout)
-
-    def latest_raw(self) -> np.ndarray | None:
-        """가장 최근 원본 프레임 (오버레이 없음).
-
-        반환:
-            (H, W) 원본 프레임 또는 None.
-        """
-        return self.pub.latest_raw()
-
-    # ================================================================== 세션
-    # 촬영 세션은 SessionController(app/session_controller.py)가 맡는다. 아래는 웹 API·기존 코드가 쓰던 이름을 그대로 넘겨 준다.
-    def start_session(self, distance_mm: float | None = None) -> dict:
-        """새 가이드 촬영 세션을 시작한다 (SessionController.start_session).
-
-        인자:
-            distance_mm: 카메라~보드 작업 거리 (mm). None 이면 설정 파일 값.
-
-        반환:
-            status() 결과.
-        """
-        return self.sessions.start_session(distance_mm)
-
-    def start_recapture(self, serial: str, version: str, names: list[str],
-                        distance_mm: float | None = None) -> dict:
-        """저장된 결과에서 고른 사진만 다시 찍는 세션을 시작한다 (SessionController.start_recapture).
-
-        인자:
-            serial: 결과의 카메라 시리얼.
-            version: 결과 버전.
-            names: 다시 찍을 사진 이름들.
-            distance_mm: 가이드 작업 거리 (mm) 또는 None.
-
-        반환:
-            status() 결과.
-        """
-        return self.sessions.start_recapture(serial, version, names, distance_mm)
-
-    def stop_session(self) -> dict:
-        """촬영을 중지한다 (SessionController.stop_session).
-
-        반환:
-            status() 결과.
-        """
-        return self.sessions.stop_session()
-
-    def set_guide_distance(self, distance_mm: float | None) -> dict:
-        """촬영 중인 세션의 가이드 작업 거리를 바꾼다 (SessionController.set_guide_distance).
-
-        인자:
-            distance_mm: 작업 거리 (mm) 또는 None (설정 파일 값).
-
-        반환:
-            status() 결과.
-        """
-        return self.sessions.set_guide_distance(distance_mm)
-
-    def min_distance_mm(self) -> float | None:
-        """지금 프로파일·보드의 최소 작업 거리 (SessionController.min_distance_mm).
-
-        반환:
-            mm 또는 None.
-        """
-        return self.sessions.min_distance_mm()
-
-    def skip(self) -> dict:
-        """현재 목표를 건너뛴다 (SessionController.skip).
-
-        반환:
-            status() 결과.
-        """
-        return self.sessions.skip()
-
-    def force_capture(self) -> dict:
-        """지금 프레임을 강제로 저장한다 (SessionController.force_capture).
-
-        반환:
-            status() 결과.
-        """
-        return self.sessions.force_capture()
-
-    def calibrate_now(self, wait: bool = False) -> dict:
-        """지금까지 찍은 사진으로 캘리브레이션을 시작한다 (SessionController.calibrate_now).
-
-        인자:
-            wait: True 면 계산이 끝날 때까지 기다린다.
-
-        반환:
-            status() 결과.
-        """
-        return self.sessions.calibrate_now(wait)
-
-    def _start_calibration(self) -> threading.Thread:
-        """계산 스레드를 시작한다 (잠금 안에서 부른다, SessionController._start_calibration).
-
-        반환:
-            시작한 계산 스레드.
-        """
-        return self.sessions._start_calibration()
-
-    def _camera_settings(self) -> dict:
-        """카메라에 실제 적용된 설정값 (결과 파일에 기록).
-
-        반환:
-            설정 dict (카메라가 없으면 빈 dict).
-        """
-        return self.hub.settings()
+        w, sensor = self.stream_width, self.profile.sensor
+        return draw_no_camera((w, int(w * sensor.height / sensor.width)), self.camera_error)
 
     # ================================================================== 상태
     def camera_serial(self) -> str:
@@ -862,18 +523,39 @@ class CalibService:
                 out["frame"]["all_ok"] = st.all_ok
             return out
 
-    def session_image(self, name: str) -> Path:
-        """세션 사진 파일 경로 (SessionController.session_image).
+    # ================================================================== 체커보드
+    def check_board_change(self, force: bool = False) -> None:
+        """지금 보드를 바꿔도 되는지 확인한다.
 
         인자:
-            name: 사진 파일 이름.
+            force: True 면 계산하지 않은 중지 세션이 있어도 통과.
 
-        반환:
-            파일 경로.
+        예외:
+            ServiceError: 촬영·계산 중. ConfirmRequired: 계산하지 않은 사진이 있는 중지 세션.
         """
-        return self.sessions.session_image(name)
+        with self._lock:
+            self._check_busy("체커보드 설정을 바꿀")
+            self._confirm_discard(force)
 
-    # ================================================================== 프로파일 (조회 + 활성 선택만)
+    def set_board(self, board: BoardSpec, force: bool = False) -> None:
+        """사용할 체커보드 사양을 바꾼다. 다음 촬영부터 쓰고, 이전 보드로 찍던 세션은 화면에서 닫는다.
+
+        인자:
+            board: 새 보드 사양.
+            force: True 면 계산하지 않은 중지 세션이 있어도 진행한다.
+
+        예외:
+            ServiceError, ConfirmRequired: check_board_change() 와 같다.
+        """
+        with self._lock:
+            self.check_board_change(force)
+            self._reset_session()
+            self.board = board
+            self._fake_idle_pose = None
+            if isinstance(self.cam, FakeCamera):   # 가상 카메라는 보드를 그려서 보여 주므로 함께 바꾼다
+                self.cam.board = board
+
+    # ================================================================== 프로파일 (조회 + 활성 선택)
     def profiles(self) -> dict:
         """모든 프로파일 내용(+근사 카메라 행렬), 보드, 기준값 (조회 전용).
 
@@ -926,188 +608,6 @@ class CalibService:
                 self._close_camera()
                 self._open_camera(self.device, profile=prof)
         return self.profiles()
-
-    # ================================================================== 결과 (조회 전용)
-    def results(self) -> list[dict]:
-        """결과 버전 목록: RMS, 장수, 합격 여부, 사용 중 여부, 무결성 검사 결과.
-
-        반환:
-            [{serial, version, active, rms, n_images, coverage, passed, fx, fy, integrity}] (최신 버전부터).
-        """
-        return self.results_repo.rows()
-
-    def result_path(self, serial: str, version: str) -> Path:
-        """목록에 있는 결과만 허용 (경로 조작 방지).
-
-        인자:
-            serial: 카메라 시리얼 (결과 폴더 이름, 예: 'TEMP-0001').
-            version: 결과 버전 폴더 이름 (예: '20261209_114644').
-
-        반환:
-            버전 폴더 경로.
-
-        예외:
-            FileNotFoundError: 목록에 없을 때.
-        """
-        return self.results_repo.path(serial, version)
-
-    def result_detail(self, serial: str, version: str) -> dict:
-        """결과 한 버전의 상세. 파일이 변경되었으면 integrity=False 와 이유를 함께 돌려준다.
-
-        인자:
-            serial: 카메라 시리얼 (결과 폴더 이름, 예: 'TEMP-0001').
-            version: 결과 버전 폴더 이름 (예: '20261209_114644').
-
-        반환:
-            {serial, version, integrity, integrity_error, active, camera_matrix, dist_coeffs, rms, image_size, report, files}.
-
-        예외:
-            FileNotFoundError: 버전이 없을 때.
-        """
-        repo = self.results_repo
-        integrity, err = True, None
-        try:
-            r = repo.load(serial, version, verify=True)
-        except ResultIntegrityError as e:
-            integrity, err = False, str(e)
-            r = repo.load(serial, version, verify=False)
-        return {
-            "serial": serial, "version": version, "integrity": integrity, "integrity_error": err,
-            "active": repo.active(serial) == version,
-            "camera_matrix": np.asarray(r["camera_matrix"]).tolist(),
-            "dist_coeffs": np.asarray(r["dist_coeffs"]).ravel().tolist(),
-            "rms": r["rms"], "image_size": r["image_size"], "report": r["report"],
-            "files": repo.files(serial, version),
-        }
-
-    def activate_result(self, serial: str, version: str) -> dict:
-        """결과 버전을 '사용할 버전'으로 지정한다. 변경된(무결성 실패) 결과는 거부한다.
-
-        인자:
-            serial: 카메라 시리얼 (결과 폴더 이름, 예: 'TEMP-0001').
-            version: 결과 버전 폴더 이름 (예: '20261209_114644').
-
-        반환:
-            {version, set_at}.
-
-        예외:
-            ServiceError: 결과가 변경되었을 때. FileNotFoundError: 버전이 없을 때.
-        """
-        try:
-            return self.results_repo.set_active(serial, version)
-        except ResultIntegrityError as e:
-            raise ServiceError(f"변경된 결과는 사용할 수 없습니다: {e}") from e
-
-    def undistort_preview(self, serial: str, version: str, width: int = 1100) -> bytes:
-        """현재 카메라 프레임을 이 결과로 왜곡 보정한 이미지 (JPEG).
-
-        인자:
-            serial: 카메라 시리얼 (결과 폴더 이름, 예: 'TEMP-0001').
-            version: 결과 버전 폴더 이름 (예: '20261209_114644').
-            width: 결과 이미지 가로 크기 (px).
-
-        반환:
-            JPEG 바이트.
-
-        예외:
-            ServiceError: 프레임이 없거나 해상도가 다를 때.
-        """
-        frame = self.latest_raw()
-        return self._undistort_jpeg(serial, version, frame, width)
-
-    def check_undistort(self, serial: str, version: str) -> None:
-        """왜곡 보정 영상을 시작하기 전에 결과가 있고 해상도가 현재 카메라와 맞는지 확인한다.
-
-        인자:
-            serial: 카메라 시리얼 (결과 폴더 이름).
-            version: 결과 버전 폴더 이름.
-
-        예외:
-            FileNotFoundError: 결과가 없을 때. ServiceError: 프레임이 없거나 해상도가 다를 때.
-        """
-        self.result_path(serial, version)
-        frame = self.latest_raw()
-        if frame is None:
-            raise ServiceError("카메라 프레임이 없습니다.")
-        self._undistort_maps(serial, version, frame.shape[:2], 200)
-
-    def _undistort_maps(self, serial: str, version: str, frame_shape: tuple[int, int],
-                        width: int) -> tuple[np.ndarray, np.ndarray, float]:
-        """결과(K, 왜곡 계수)로 축소 해상도용 왜곡 보정 맵을 만든다. 같은 결과·크기면 다시 계산하지 않는다.
-
-        인자:
-            serial: 카메라 시리얼 (결과 폴더 이름).
-            version: 결과 버전 폴더 이름.
-            frame_shape: 원본 프레임 (높이, 너비).
-            width: 출력 가로 크기 (px).
-
-        반환:
-            (map1, map2, 축소 비율).
-
-        예외:
-            ServiceError: 현재 카메라 해상도가 결과와 다를 때.
-        """
-        key = (serial, version, tuple(frame_shape), width)
-        cache = getattr(self, "_undist_cache", None)
-        if cache is not None and cache[0] == key:
-            return cache[1]
-        r = self.results_repo.load(serial, version, verify=False)
-        if (frame_shape[1], frame_shape[0]) != tuple(r["image_size"]):
-            raise ServiceError("현재 카메라 해상도가 결과의 해상도와 다릅니다.")
-        s = width / frame_shape[1]
-        size = (int(round(frame_shape[1] * s)), int(round(frame_shape[0] * s)))
-        K = np.asarray(r["camera_matrix"], float).copy()
-        K[:2] *= s
-        dist = np.asarray(r["dist_coeffs"], float)
-        newK, _ = cv2.getOptimalNewCameraMatrix(K, dist, size, 0.0, size)
-        m1, m2 = cv2.initUndistortRectifyMap(K, dist, None, newK, size, cv2.CV_16SC2)
-        self._undist_cache = (key, (m1, m2, s))
-        return m1, m2, s
-
-    def _undistort_jpeg(self, serial: str, version: str, frame: np.ndarray | None,
-                        width: int) -> bytes:
-        """원본 프레임 한 장을 축소 후 미리 만든 맵으로 왜곡 보정해서 JPEG 로 만든다.
-
-        인자:
-            serial: 카메라 시리얼 (결과 폴더 이름).
-            version: 결과 버전 폴더 이름.
-            frame: 원본 프레임 (없으면 ServiceError).
-            width: 출력 가로 크기 (px).
-
-        반환:
-            JPEG 바이트.
-
-        예외:
-            ServiceError: 프레임이 없거나 해상도가 다를 때.
-        """
-        if frame is None:
-            raise ServiceError("카메라 프레임이 없습니다.")
-        m1, m2, s = self._undistort_maps(serial, version, frame.shape[:2], width)
-        small = cv2.resize(frame, (m1.shape[1], m1.shape[0]), interpolation=cv2.INTER_AREA)
-        und = cv2.remap(small, m1, m2, cv2.INTER_LINEAR)
-        ok, buf = cv2.imencode(".jpg", und, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        return buf.tobytes()
-
-    def undistort_live(self, serial: str, version: str, after_id: int,
-                       width: int = 1100) -> tuple[int, bytes | None]:
-        """새 프레임이 들어올 때까지 기다렸다가 왜곡 보정한 JPEG 를 돌려준다 (실시간 영상용).
-
-        인자:
-            serial: 카메라 시리얼 (결과 폴더 이름).
-            version: 결과 버전 폴더 이름.
-            after_id: 마지막으로 보낸 프레임 번호.
-            width: 출력 가로 크기 (px).
-
-        반환:
-            (프레임 번호, JPEG 바이트). 시간 안에 새 프레임이 없으면 (같은 번호, None).
-
-        예외:
-            ServiceError: 해상도가 결과와 다를 때.
-        """
-        fid, frame = self.pub.wait_raw(after_id)
-        if fid == after_id or frame is None:
-            return after_id, None
-        return fid, self._undistort_jpeg(serial, version, frame, width)
 
 
 def _write_active_camera(app_yaml: Path, name: str) -> None:

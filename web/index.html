@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>카메라 캘리브레이션</title>
 <link rel="stylesheet" href="/static/style.css">
+<script type="importmap">
+{"imports": {"three": "/static/vendor/three/three.module.js", "three/addons/": "/static/vendor/three/addons/"}}
+</script>
 </head>
 <body>
 <header>
@@ -18,7 +21,8 @@
     <button data-tab="stereo-results" class="tab">스테레오 결과</button>
     <button data-tab="multi" class="tab">멀티 뷰</button>
     <button data-tab="annotate" class="tab">라벨링</button>
-    <button data-tab="settings" class="tab">설정 보기</button>
+    <button data-tab="models" class="tab">3D 모델</button>
+    <button data-tab="settings" class="tab">설정</button>
   </nav>
   <div id="userChip" class="chip" hidden><span id="userName"></span> <button id="logoutBtn" class="small" type="button">로그아웃</button></div>
 </header>
@@ -49,6 +53,7 @@
             <button id="btnDisconnect">연결 끊기</button>
           </div>
           <label class="row"><input type="checkbox" id="chkMirror"> 좌우 반전 (거울처럼 보기, 화면 표시만)</label>
+          <button id="btnOpenSettings" class="wide">노출·게인·체커보드 설정</button>
           <div id="deviceNote" class="note"></div>
         </div>
 
@@ -112,21 +117,61 @@
     </div>
   </section>
 
-  <!-- 설정 보기 -->
+  <!-- 설정: 촬영 설정·체커보드는 바꿀 수 있고 나머지는 조회 -->
   <section id="tab-settings" class="tab-page">
-    <div class="card">
+    <div class="card set-profile">
       <h2>카메라 프로파일</h2>
-      <p class="note">값은 <code>config/cameras/*.yaml</code> 파일에서 수정합니다. 여기서는 사용할 프로파일만 고를 수 있습니다.</p>
       <div class="row">
-        <select id="profileSelect"></select>
+        <select id="profileSelect" aria-label="카메라 프로파일"></select>
         <button id="btnProfile" class="primary">이 프로파일 사용</button>
       </div>
-      <pre id="profileView"></pre>
     </div>
-    <div class="card">
-      <h2>보드 · 촬영 기준값</h2>
-      <p class="note"><code>config/boards/</code>, <code>config/calibration.yaml</code> (조회 전용)</p>
-      <pre id="configView"></pre>
+    <div class="set-grid">
+      <div class="card">
+        <h2>실시간 영상</h2>
+        <div class="video"><img id="setStream" alt="설정을 확인하는 실시간 영상" hidden></div>
+        <p class="note" id="setNoStream">이 프로파일을 쓰는 카메라를 모노 탭에서 연결하면, 밝기를 보면서 조절할 수 있습니다.</p>
+        <p class="note" id="setSimulated" hidden>가상 카메라의 합성 영상이라 노출과 게인을 바꿔도 밝기가 변하지 않습니다.</p>
+      </div>
+      <div class="set-col">
+      <div class="card" id="acqCard">
+        <h2>촬영 설정 <span id="acqState" class="badge"></span></h2>
+        <div id="acqFields"></div>
+        <p id="acqSpeed" class="note"></p>
+        <p class="set-error" id="acqError" role="alert"></p>
+        <div class="row"><button id="acqSave" class="primary">저장</button><button id="acqRevert">저장된 값으로 되돌리기</button></div>
+        <p class="note" id="acqNote"></p>
+        <p class="note">스테레오와 멀티 뷰는 다음에 연결할 때 저장된 값을 씁니다.</p>
+      </div>
+      <div class="card" id="boardCard">
+        <h2>체커보드 <span id="boardState" class="badge"></span></h2>
+        <div class="set-board">
+          <div>
+            <label class="set-line">가로 안쪽 코너 수 <input id="boardCols" type="number" min="3" max="50" step="1"></label>
+            <label class="set-line">세로 안쪽 코너 수 <input id="boardRows" type="number" min="3" max="50" step="1"></label>
+            <label class="set-line">한 칸 크기 (mm) <input id="boardSquare" type="number" min="0.1" max="1000" step="0.01"></label>
+          </div>
+          <div id="boardDrawing"></div>
+        </div>
+        <p class="note" id="boardSummary"></p>
+        <p class="set-error" id="boardError" role="alert"></p>
+        <div class="row"><button id="boardSave" class="primary">저장</button><button id="boardRevert">저장된 값으로 되돌리기</button></div>
+        <p class="note">코너 수는 칸 수가 아니라 주황 점의 개수입니다. 칸 크기는 인쇄한 보드를 자로 잰 값을 넣으세요.
+          칸 크기가 틀리면 스테레오 거리도 같은 비율로 틀어집니다. 이미 저장된 보정 결과는 바뀌지 않습니다.</p>
+      </div>
+      </div>
+      <div class="card">
+        <h2>카메라 정보 <span class="note">조회 전용</span></h2>
+        <div id="cameraSpec"></div>
+        <p class="note">카메라와 렌즈의 사양이라 여기서는 바꾸지 않습니다. 장비를 바꿨으면 <code id="cameraSpecFile"></code> 에서 고칩니다.</p>
+        <details><summary class="note">원본 값 모두 보기</summary><pre id="profileView"></pre></details>
+      </div>
+      <div class="card">
+        <h2>촬영·합격 기준 <span class="note">조회 전용</span></h2>
+        <div id="criteriaView"></div>
+        <p class="note">결과끼리 같은 기준으로 비교하기 위해 고정해 둔 값입니다. <code>config/calibration.yaml</code> 에서 고칩니다.</p>
+        <details><summary class="note">원본 값 모두 보기</summary><pre id="configView"></pre></details>
+      </div>
     </div>
   </section>
 <div id="toast"></div>
@@ -206,7 +251,7 @@
           <label class="stereo-field">종류
             <select id="rawKind"><option value="scene">물체 장면</option><option value="empty_table">빈 작업대</option></select></label>
         </div>
-        <label class="stereo-field">작업 거리 (cm, 선택) <input id="rawDistance" type="number" min="5" max="1000" step="1" inputmode="decimal"></label>
+        <label class="stereo-field">작업 거리 (cm, 3D 모델링에 필요) <input id="rawDistance" type="number" min="5" max="1000" step="1" inputmode="decimal"></label>
         <label class="stereo-field">대상 ID (쉼표로 구분, 선택) <input id="rawTargets" type="text" placeholder="예: wrench_01, block_10mm" autocomplete="off"></label>
         <label class="stereo-field">메모 <input id="rawNotes" type="text" maxlength="300" autocomplete="off"></label>
         <button id="rawCapture" class="wide primary" disabled>원본 쌍 저장</button>
@@ -281,7 +326,6 @@
         <label class="stereo-field multi-field">방식
           <select id="multiMode"></select></label>
         <div class="row multi-inputs">
-          <label data-field="fps">fps <input id="multiFps" type="number" min="0" step="0.5" inputmode="decimal" placeholder="자동"></label>
           <label data-field="interval_s">간격 <input id="multiInterval" type="number" min="0.05" step="0.1" inputmode="decimal"> 초</label>
           <label data-field="line">입력선 <select id="multiLine"></select></label>
         </div>
@@ -290,7 +334,7 @@
         </div>
         <label id="multiAutosaveRow" class="ann-check"><input id="multiAutosave" type="checkbox"> 찍힐 때마다 데이터셋에 자동 저장</label>
         <button id="multiRunApply" class="wide">실행 방식 적용 (이 칸만)</button>
-        <p class="note" id="multiRunNote">연속 = 계속 찍기 (fps 비우면 프로파일 값과 멀티 뷰 상한 중 작은 값) · 주기 촬영 = 간격마다 한 장 · 수동 = 📸 를 누를 때 한 장 · 외부 신호 = 입력선에 신호가 올 때 한 장.
+        <p class="note" id="multiRunNote">연속 = 카메라 대수에 맞는 최대 속도로 계속 찍기 (자동) · 주기 촬영 = 간격마다 한 장 · 수동 = 📸 를 누를 때 한 장 · 외부 신호 = 입력선에 신호가 올 때 한 장.
           시작 지연은 ▶ 실행을 누른 뒤 그 칸이 찍기 시작할 때까지 기다리는 시간입니다 (칸마다 다르게 두면 실행 시점이 어긋납니다).</p>
         <p class="note">프로파일 파일(config/cameras/*.yaml)은 바꾸지 않습니다. 계속 쓸 값은 프로파일 파일에서 고치세요.</p>
         <div class="actions"><a id="multiSnapshot" class="stereo-download" target="_blank" rel="noopener">원본 해상도 사진 열기</a></div>
@@ -358,10 +402,65 @@
   </div>
 </section>
 
+<!-- 3D 모델: MAVS 모델링 실행과 결과 보기 -->
+<section class="tab-page" id="tab-models">
+  <div class="m3d">
+    <div class="ann-side">
+    <section class="card">
+      <h2>모델링 실행 <span class="chip" id="mavsState">확인 중</span></h2>
+      <label class="login-field">원본 장면
+        <span class="row"><select id="mavsScene"></select>
+          <button id="mavsScan" class="small" title="장면 목록 새로고침" type="button">↻</button></span></label>
+      <label class="login-field">설정 <select id="mavsPreset"></select></label>
+      <button id="mavsRun" class="primary wide" type="button" disabled>모델링 실행</button>
+      <p class="note" id="mavsMessage"></p>
+      <ul id="mavsJobs" class="ann-history"></ul>
+    </section>
+    <aside class="ann-list card">
+      <h2>모델 <span class="note" id="m3dCount"></span>
+        <button id="m3dRefresh" class="small" title="목록 새로고침" type="button">↻</button></h2>
+      <ul id="m3dItems" class="ann-items"></ul>
+      <p class="note" id="m3dRoot"></p>
+    </aside>
+    </div>
+    <div class="ann-main">
+      <div class="ann-toolbar">
+        <button data-look="original" class="tool active" type="button">원본 색</button>
+        <button data-look="object" class="tool" type="button">물체별 색</button>
+        <button data-look="estimated" class="tool" type="button">측정·추정 구분</button>
+        <span class="ann-hint note" id="m3dHint"></span>
+        <button id="m3dOriginalsToggle" class="tool active" type="button" title="3D 화면 아래의 좌우 원본 사진 보이기·숨기기">원본 사진</button>
+        <button id="m3dFit" class="small" type="button" title="모델 전체가 보이게 맞추기">맞추기</button>
+      </div>
+      <div class="ann-canvas-wrap" id="m3dWrap"><p class="ann-empty note" id="m3dEmpty">왼쪽에서 모델을 고르세요.</p></div>
+      <p class="note">왼쪽 버튼 끌기 = 회전, 휠 = 확대·축소, 오른쪽 버튼 끌기 = 이동, 물체 누르기 = 치수 보기. 바닥 격자 한 칸은 50 mm 입니다.</p>
+      <section id="m3dOriginals" class="m3d-originals">
+        <p class="note" id="m3dOriginalNote"></p>
+        <div id="m3dOriginalImages" class="m3d-original-images"></div>
+      </section>
+    </div>
+    <aside class="ann-side">
+      <section class="card">
+        <h2>파일 받기</h2>
+        <div class="actions" id="m3dFiles"></div>
+        <p class="note" id="m3dMeta"></p>
+      </section>
+      <section class="card">
+        <h2>물체 <span class="note" id="m3dObjectCount"></span></h2>
+        <ul id="m3dObjects" class="ann-labels m3d-objects"></ul>
+        <div id="m3dDetail"></div>
+        <p class="note">치수는 영상에서 추정한 값입니다. 가공이나 검사에 쓰기 전에 실제 물체를 재서 확인하세요.</p>
+      </section>
+    </aside>
+  </div>
+</section>
+
 </main>
 <script src="/static/app.js"></script>
+<script src="/static/settings.js"></script>
 <script src="/static/stereo.js"></script>
 <script src="/static/multiview.js"></script>
 <script src="/static/annotate.js"></script>
+<script type="module" src="/static/models3d.js"></script>
 </body>
 </html>

@@ -237,6 +237,9 @@ def test_pairing_warning_names_the_missing_camera():
     assert "오른쪽 카메라 영상이 들어오지 않아" in text and "software" in text and "배선" in text
     assert "왼쪽 카메라 영상" in pairing_warning(9.0, {"left": 0, "right": 5}, "software", stats)
     assert "배선" not in pairing_warning(9.0, {"left": 0, "right": 5}, "software", stats)
+    for counts in ({"left": 5, "right": 0}, {"left": 0, "right": 0}):
+        action = pairing_warning(9.0, counts, "action", stats)
+        assert "broadcast" in action and "배선" not in action
     assert "두 카메라 모두" in pairing_warning(9.0, {"left": 0, "right": 0}, "software", stats)
     skew = pairing_warning(9.0, both, "software", {"pairs": 1, "rejected": 40, "max_dt_ms": 30.0})
     assert "시각 차" in skew and "30" in skew and "software_trigger" in skew

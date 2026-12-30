@@ -257,6 +257,8 @@ class StereoRig(CameraGroup):
         self.rig = rig  # 리그 설정
         self.profiles = {r: rig.camera_profile(r, config_dir) for r in ROLES}  # 역할별 카메라 프로파일
         self.cams.update({r: Camera(self.profiles[r]) for r in ROLES})  # 역할별 Camera
+        for cam in self.cams.values():
+            cam.link_share = len(self.cams)   # 두 대가 한 포트를 나눠 쓴다고 보고 속도를 정한다
         self.pairer = FramePairer(rig.sync.max_pair_dt_ms)  # 프레임 짝짓기
         self._trigger = None  # 트리거 송신 스레드 (TriggerLoop), 자유 실행 모드에서는 사용하지 않음
 

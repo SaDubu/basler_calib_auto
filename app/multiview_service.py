@@ -6,12 +6,12 @@
 - 화면 보내기는 모노·스테레오와 같은 FramePublisher + MJPEG 스트림을 쓴다.
 
 효율 (카메라 grab 부담 줄이기):
-    1) 카메라마다 프레임 속도 상한(multiview.max_fps)을 걸어 GigE 대역폭과 PC 색 변환 부담을 줄인다.
+    1) 카메라 기종과 대수에 맞춰, 프레임이 깨지지 않는 가장 빠른 속도를 자동으로 건다 (core/frame_speed.py).
     2) 화면 합성은 preview_fps 로만 하고, 새 프레임이 온 칸만 다시 축소한다.
     3) 합친 한 장을 한 번만 JPEG 로 만들어 MJPEG 하나로 보낸다 (브라우저 연결 수 제한 회피).
     4) 원본 해상도 영상은 요청할 때만(칸별 스냅샷) 인코딩한다.
 
-칸별 실행 제어 (core.MultiCamera): 칸마다 실행/정지, 실행 방식(연속·주기·수동·외부 신호), 시작 지연, fps.
+칸별 실행 제어 (core.MultiCamera): 칸마다 실행/정지, 실행 방식(연속·주기·수동·외부 신호), 시작 지연.
 트리거로 찍는 칸은 '자동 저장'을 켜면 새로 찍힌 장마다 데이터셋에 저장한다 (app/autosave.py AutoSaver).
 """
 from __future__ import annotations
@@ -28,9 +28,8 @@ import cv2
 import numpy as np
 
 from calib.guide import generate_targets
-from core import (CONFIG_DIR, MAX_CAMERAS, RUN_MODE_TYPES, TRIGGER_LINES, CameraError, CameraSlot, MultiCamera,
+from core import (CONFIG_DIR, MAX_CAMERAS, RUN_MODE_TYPES, TRIGGER_LINES, BoardSpec, CameraError, CameraSlot, MultiCamera,
                   ProfileError, RunStatus, discover_cameras, list_profiles, load_app_config, load_board)
-from core.multi import value_for_count
 from .autosave import AutoSaver
 from .grid import GAP, GRID_SIZES, GridComposer, TileLabel, grid_cells, grid_layout
 from .service import ServiceError
@@ -38,14 +37,14 @@ from .streaming import FramePublisher
 
 log = logging.getLogger(__name__)
 
-DEFAULTS = {"stream_width": 1600, "max_fps": 10.0, "preview_fps": 10.0}  # app.yaml multiview 기본값
+DEFAULTS = {"stream_width": 1600, "preview_fps": 10.0}  # app.yaml multiview 기본값
 
 
 class MultiViewService:
     """멀티 뷰의 중심 객체. 카메라 묶음(MultiCamera)을 열고, 합성 스레드가 격자 화면을 만들어 공개한다."""
 
     def __init__(self, fake: bool = False, config_dir: Path = CONFIG_DIR, board_name: str | None = None,
-                 jpeg_quality: int = 80, stream_width: int | None = None, max_fps: float | None = None,
+                 jpeg_quality: int = 80, stream_width: int | None = None,
                  preview_fps: float | None = None):
         """설정(app.yaml 의 multiview)을 읽고 상태를 준비한다. 카메라는 connect() 에서 연다.
 
@@ -55,7 +54,6 @@ class MultiViewService:
             board_name: 가상 카메라가 그릴 보드 이름 (None 이면 app.yaml 의 active_board).
             jpeg_quality: 웹 영상 JPEG 품질.
             stream_width: 합친 화면 가로 크기 (None 이면 app.yaml multiview.stream_width).
-            max_fps: 카메라별 프레임 속도 상한 (None 이면 app.yaml multiview.max_fps, 0 이면 상한 없음).
             preview_fps: 화면 갱신 속도 (None 이면 app.yaml multiview.preview_fps).
         """
         self.fake = fake  # 연습 모드 (가상 카메라)
@@ -64,13 +62,7 @@ class MultiViewService:
         cfg = {**DEFAULTS, **(app_cfg.get("multiview") or {})}
         self.board_name = board_name or app_cfg.get("active_board")  # 가상 카메라용 보드 이름
         self.stream_width = int(stream_width or cfg["stream_width"])  # 합친 화면 가로 (px)
-        mf = cfg["max_fps"] if max_fps is None else max_fps
-        self.max_fps = float(mf) if mf else None  # 카메라별 프레임 속도 상한 (None = 프로파일 값 그대로)
         self.preview_fps = max(1.0, float(preview_fps or cfg["preview_fps"]))  # 화면 갱신 속도 상한
-        # {카메라 수: GigE 패킷 간 지연(틱)}. 여러 대가 한 네트워크 카드를 나눠 쓸 때 패킷 손실을 막는다
-        self.inter_packet_delay: dict[int, int] | None = cfg.get("inter_packet_delay") or None
-        # {카메라 수: 프레임 속도 상한}. 여러 대가 나눠 쓰는 대역폭에 맞춰 max_fps 보다 더 낮출 때 쓴다
-        self.max_fps_by_count: dict[int, int] | None = cfg.get("max_fps_by_count") or None
         self.pub: FramePublisher[None] = FramePublisher(jpeg_quality)  # 화면 JPEG 공개
         self.composer = GridComposer(self.stream_width)  # 격자 합성기
 
@@ -163,17 +155,13 @@ class MultiViewService:
 
         return {"board": self._board, "seed": index, "pose_provider": pose, "reuse_same_pose": True}
 
-    def fps_limit_for(self, count: int) -> float | None:
-        """카메라 수에 맞는 프레임 속도 상한: max_fps 와 max_fps_by_count 표 값 중 작은 값.
+    def set_board(self, board: BoardSpec) -> None:
+        """가상 카메라가 그릴 보드를 바꾼다 (다음 연결부터). 실제 카메라 화면에는 영향이 없다.
 
         인자:
-            count: 여는 카메라 수.
-
-        반환:
-            상한 (fps). 둘 다 없으면 None (프로파일 값 그대로).
+            board: 새 보드 사양.
         """
-        limits = [v for v in (self.max_fps, value_for_count(self.max_fps_by_count, count)) if v]
-        return float(min(limits)) if limits else None
+        self._board = board
 
     def connect(self, device_ids: list[str], profiles: dict[str, str] | None = None) -> dict:
         """고른 카메라들(최대 8대)을 연다. 이미 열린 묶음이 있으면 닫고 새로 연다.
@@ -205,9 +193,7 @@ class MultiViewService:
             self._close_group()
             try:
                 group = MultiCamera([known[i] for i in ids], config_dir=self.config_dir,
-                                    max_fps=self.fps_limit_for(len(ids)),
-                                    profiles=profiles, fake_kwargs_for=self._fake_kwargs,
-                                    inter_packet_delay=self.inter_packet_delay)
+                                    profiles=profiles, fake_kwargs_for=self._fake_kwargs)
                 self.group = group   # 가상 카메라 자세 계산이 group 을 참조하므로 먼저 둔다
                 group.open()
                 group.start_stream()
@@ -368,12 +354,12 @@ class MultiViewService:
         return list(range(len(group.slots))) if indexes is None else [self._check_index(i) for i in indexes]
 
     def set_run(self, index: int, settings: dict[str, Any]) -> dict:
-        """칸 하나의 실행 방식(연속/주기/수동/외부 신호, fps, 간격, 시작 지연, 자동 저장)을 바꾼다.
+        """칸 하나의 실행 방식(연속/주기/수동/외부 신호, 간격, 시작 지연, 자동 저장)을 바꾼다.
         실행 중이면 새 방식으로 다시 시작한다 (시작 지연부터 다시 셈). 지금 연결에만 적용.
 
         인자:
             index: 칸 번호.
-            settings: RunSettings 항목 dict (빠진 항목·None 은 지금 값 그대로, fps 0 은 자동).
+            settings: RunSettings 항목 dict (빠진 항목·None 은 지금 값 그대로).
 
         반환:
             status().
@@ -381,8 +367,6 @@ class MultiViewService:
         with self._lock:
             self._check_index(index)
             changes = {k: v for k, v in settings.items() if v is not None}
-            if "fps" in settings and not settings.get("fps"):
-                changes["fps"] = None   # 0 / 빈 값 = 자동 (프로파일과 상한 중 작은 값)
             try:
                 run = self.group.slots[index].run.updated(**changes)
             except CameraError as e:
@@ -709,7 +693,7 @@ class MultiViewService:
 
         반환:
             {connected, fake, max_cameras, grid_sizes, layout, cells, cols, rows, focus, selected,
-             max_fps, inter_packet_delay, preview_fps, display_fps, error, slots: [...], profiles: [...], run_modes, trigger_lines,
+             preview_fps, display_fps, error, slots: [...], profiles: [...], run_modes, trigger_lines,
              tiles: [{index, x, y, w, h}]}.
         """
         with self._lock:
@@ -731,9 +715,6 @@ class MultiViewService:
                 "connected": group is not None, "fake": self.fake, "max_cameras": MAX_CAMERAS,
                 "grid_sizes": list(GRID_SIZES), "layout": self.layout, "cells": cells, "cols": cols, "rows": rows,
                 "focus": self.focus, "selected": self.selected,
-                # 연결 중이면 카메라 수에 맞춰 실제로 건 상한·패킷 간 지연, 아니면 설정값
-                "max_fps": group.max_fps if group else self.max_fps,
-                "inter_packet_delay": group.shared_delay if group else None,
                 "preview_fps": self.preview_fps, "display_fps": round(self.pub.fps, 1), "error": self.error,
                 "slots": slots, "profiles": list_profiles(self.config_dir),
                 "run_modes": {k: m.to_dict() for k, m in RUN_MODE_TYPES.items()}, "trigger_lines": list(TRIGGER_LINES), "tiles": self._tiles(cells, n),

@@ -195,7 +195,7 @@ def issue_action_command(device_key: int, group_key: int, group_mask: int,
     pylon, _ = _pylon()
     try:
         tl = pylon.TlFactory.GetInstance().CreateTl("BaslerGigE")
-        tl.IssueActionCommand(int(device_key), int(group_key), int(group_mask), str(broadcast))
+        tl.IssueActionCommandNoWait(int(device_key), int(group_key), int(group_mask), str(broadcast))
     except Exception as e:
         raise CameraError(f"액션 커맨드를 보낼 수 없습니다: {e}") from e
 

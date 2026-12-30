@@ -245,18 +245,18 @@ class Camera(CameraBase):
         """
         if profile is not None:
             self.profile = profile
-        a, g = self.profile.acquisition, self.profile.gige
+        s, a, g = self.profile.sensor, self.profile.acquisition, self.profile.gige
+        # ace 2 의 기본값은 가운데 ROI (오프셋 8, 8). MAVS 는 보정과 촬영의 오프셋이 0 인지 확인하므로 항상 0 에서 시작한다
+        self.set_roi(0, 0, s.width, s.height)
         self._set_first(["PixelFormat"], a.pixel_format)
         self._set_first(["ExposureAuto"], "Off")
         self._set_first(["GainAuto"], "Off")
         self.set_exposure(a.exposure_us)
         self.set_gain(a.gain_db)
-        self._set_first(["AcquisitionFrameRateEnable"], True)
-        self._set_first(["AcquisitionFrameRateAbs", "AcquisitionFrameRate"], a.frame_rate)
         self._set_first(["TriggerMode"], "Off")
         # GigE 전송 설정 (USB 카메라에는 노드가 없으므로 경고만 남는다)
         self._set_first(["GevSCPSPacketSize"], g.packet_size)
-        self._set_first(["GevSCPD"], g.inter_packet_delay)
+        self.use_max_speed()   # 프레임 속도와 패킷 간 지연은 기종과 대수에 맞춰 자동으로 정한다
         try:
             tl = self._require().GetTLNodeMap()
             hb = tl.GetNode("HeartbeatTimeout")
@@ -275,7 +275,7 @@ class Camera(CameraBase):
         """GigE 패킷 간 지연(GevSCPD, 틱)을 바꾼다. 스트림을 멈춘 상태에서 부른다.
 
         인자:
-            ticks: 패킷 간 지연 (acA 는 1 틱 = 8 ns).
+            ticks: 패킷 간 지연 (1 틱의 길이는 delay_tick_ns).
         """
         self._set_first(["GevSCPD"], int(ticks))
         if self.profile is not None:
@@ -288,6 +288,7 @@ class Camera(CameraBase):
             us: 노출 시간 (µs).
         """
         self._set_first(["ExposureTimeAbs", "ExposureTime"], float(us))
+        self.refresh_frame_rate()   # 노출이 길면 그만큼 느려진다
 
     def set_gain(self, db: float) -> None:
         """게인(dB)을 설정한다.
@@ -314,14 +315,72 @@ class Camera(CameraBase):
             self._gain_raw_warned = True
         self._set_first(["GainRaw"], raw)
 
+    def setting_limits(self) -> dict[str, tuple[float, float]]:
+        """카메라 노드가 알려 주는 노출(µs)·게인(dB) 범위.
+
+        반환:
+            {항목: (최소, 최대)}. 못 읽은 항목은 뺀다. GainRaw 만 있는 카메라의 게인은 set_gain 의 환산 범위(0~24 dB).
+        """
+        names = {"exposure_us": ("ExposureTimeAbs", "ExposureTime"), "gain_db": ("Gain", "GainAbs")}
+        out: dict[str, tuple[float, float]] = {}
+        for key, candidates in names.items():
+            node = next((n for n in map(self._node, candidates) if n is not None), None)
+            if node is None:
+                continue
+            try:
+                out[key] = (float(node.GetMin()), float(node.GetMax()))
+            except Exception as e:
+                log.debug("%s 범위를 읽지 못함: %s", key, e)
+        if "gain_db" not in out and self._node("GainRaw") is not None:
+            out["gain_db"] = (0.0, 24.0)
+        return out
+
     def set_frame_rate(self, fps: float) -> None:
-        """프레임 속도(fps)를 설정한다. 프로파일 값보다 낮춰서 여러 대를 동시에 볼 때 대역폭·CPU 를 아낀다.
+        """프레임 속도(fps)를 설정한다. 센서나 노출이 허락하는 것보다 높게 주면 카메라가 낼 수 있는 최대로 찍는다.
 
         인자:
             fps: 프레임 속도 (fps).
         """
         self._set_first(["AcquisitionFrameRateEnable"], True)
         self._set_first(["AcquisitionFrameRateAbs", "AcquisitionFrameRate"], float(fps))
+
+    def _read_first(self, names: tuple[str, ...]) -> float | None:
+        """names 중 읽을 수 있는 첫 노드의 숫자 값.
+
+        인자:
+            names: 후보 노드 이름 (모델마다 이름이 다르다).
+
+        반환:
+            값. 하나도 읽지 못하면 None.
+        """
+        for name in names:
+            try:
+                value = self.get(name)
+            except Exception as e:
+                log.debug("%s 를 읽지 못함: %s", name, e)
+                continue
+            if value:
+                return float(value)
+        return None
+
+    def max_frame_rate(self) -> float | None:
+        """카메라가 계산해 주는 실제 속도 (센서, 노출, 전송 설정을 모두 반영한 값).
+
+        반환:
+            fps. 읽지 못하면 None.
+        """
+        return self._read_first(("ResultingFrameRateAbs", "BslResultingAcquisitionFrameRate", "ResultingFrameRate"))
+
+    def delay_tick_ns(self) -> float:
+        """패킷 간 지연 1 틱의 길이 (ace Classic 은 8 ns, ace 2 는 1 ns). 카메라의 틱 주파수에서 구한다.
+
+        반환:
+            나노초. 주파수를 읽지 못하면 모델 이름으로 정한다.
+        """
+        hz = self._read_first(("GevTimestampTickFrequency",))
+        if hz:
+            return 1e9 / hz
+        return 1.0 if (self.profile.camera.model or "").lower().startswith("a2a") else 8.0
 
     def set_roi(self, x: int, y: int, w: int, h: int) -> None:
         """관심 영역(ROI)을 설정한다: 크기를 먼저 바꾸고 위치를 바꾼다.

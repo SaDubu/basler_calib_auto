@@ -1,5 +1,7 @@
 """가이드 촬영 판정 로직 테스트 (카메라 / 창 없이)."""
 import copy
+import json
+from collections import Counter
 
 import numpy as np
 import pytest
@@ -7,7 +9,7 @@ import pytest
 from core import FakeCamera, load_board, load_calibration_config, load_profile
 from core.fake import render_board_view
 from calib.capture_policy import GuidedSession
-from calib.guide import generate_targets, polygon_iou
+from calib.guide import generate_targets, polygon_iou, random_capture_order
 from calib.patterns import detect_checkerboard
 from calib.pose import estimate_pose
 from calib.simulate import SimulatedHand
@@ -126,6 +128,53 @@ def test_full_simulated_session(small, tmp_path):
     fx = rep.result.camera_matrix[0, 0]
     assert rep.result.rms < 0.3
     assert fx == pytest.approx(s.K[0, 0], rel=0.02)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_order_has_all_fronts_then_balanced_random_tilts(small, seed):
+    """어떤 난수로 섞어도: 정면 9곳이 먼저, 25장이면 네 방향이 4장씩, 위치도 고르고, 모든 목표가 한 번씩 나오는지.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        seed: 난수 시드.
+    """
+    prof, board, _ = small
+    ts = generate_targets(board, prof.approx_camera_matrix(), prof.image_size)
+    order = random_capture_order(ts, np.random.default_rng(seed))
+    assert sorted(order) == list(range(45))
+    first = [ts[i] for i in order[:25]]
+    assert len({t.pos for t in first[:9]}) == 9 and {t.pose for t in first[:9]} == {"front"}
+    tilts = first[9:]
+    assert Counter(t.pose for t in tilts) == {
+        "left_far": 4, "right_far": 4, "top_far": 4, "bottom_far": 4}
+    per_pos = Counter(t.pos for t in tilts)
+    assert len(per_pos) == 9 and max(per_pos.values()) <= 2
+    assert len({t.pose for t in tilts[:4]}) == 4       # 일찍 멈춰도 네 방향이 다 있다
+
+
+def test_order_changes_between_sessions_but_ids_do_not(small, tmp_path):
+    """세션마다 순서는 달라지지만 목표 번호의 뜻(위치·자세)은 같고, 거리를 바꿔도 순서가 유지되며 기록에 남는지.
+
+    인자:
+        small: (프로파일, 보드, 기준값).
+        tmp_path: 파일을 쓸 임시 폴더 (pytest).
+    """
+    prof, board, cfg = small
+    a = GuidedSession(prof, board, cfg, tmp_path / "a", rng=np.random.default_rng(1))
+    b = GuidedSession(prof, board, cfg, tmp_path / "b", rng=np.random.default_rng(2))
+    assert a.order != b.order
+    assert [(t.id, t.pos, t.pose) for t in a.targets] == [(t.id, t.pos, t.pose) for t in b.targets]
+    for i in a.order[:9]:                              # 정면 9장을 끝낸 상태
+        a.targets[i].done = True
+    before = list(a.order)
+    a._advance()
+    assert a.current.id == before[9]
+    a.set_distance(900)
+    assert a.order == before and a.current.id == before[9]
+    a.skip()
+    assert a.current.id == before[10]
+    a._save_progress()
+    assert json.loads((tmp_path / "a" / "session.json").read_text(encoding="utf-8"))["order"] == before
 
 
 def test_recapture_reopens_target(small, tmp_path):

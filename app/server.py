@@ -22,31 +22,43 @@ from .annotate_service import DEFAULT_DATASET_DIR, AnnotationService
 from .auth import Auth, AuthMiddleware, UserStore
 from .auth_routes import auth_router
 from .device_modes import ModeArbiter
+from .model_originals import ModelOriginals
+from .model_repository import ModelRepository
+from .model_routes import model_router
+from .modeling_routes import modeling_router
+from .modeling_service import ModelingService, modeling_from_config
+from .modules import ServerModules
 from .mono_routes import mono_router
 from .multiview_routes import multiview_router
 from .multiview_service import MultiViewService
 from .service import CalibService
+from .settings_routes import settings_router
+from .settings_service import SettingsService
 from .stereo_routes import stereo_router
 from .stereo_service import StereoService
 
 log = logging.getLogger(__name__)
 WEB_DIR = PROJECT_ROOT / "web"
+DEFAULT_MODELS_ROOT = "../MAVS/outputs"  # MAVS 결과 폴더 (app.yaml 에 models.root 가 없을 때)
 
 
 def create_app(service: CalibService | None = None, manage_service: bool = True,
                stereo_service: StereoService | None = None, multiview_service: MultiViewService | None = None,
                annotation_service: AnnotationService | None = None, auth: Auth | None = None,
+               model_repository: ModelRepository | None = None, modeling_service: ModelingService | None = None,
                **service_kwargs) -> FastAPI:
     """FastAPI 앱을 만들고 모든 API 경로를 등록한다. 서비스(CalibService)는 하나만 만들어 모든 요청이 공유한다.
-    manage_service=True 면 서버 시작/종료 때 서비스도 시작/종료한다.
+    manage_service=True 면 등록한 모듈(모노·스테레오·멀티 뷰·MAVS)을 서버와 함께 시작하고 정리한다.
 
     인자:
         service: 이미 만든 서비스 (테스트용). None 이면 service_kwargs 로 새로 만든다.
-        manage_service: True 면 서버 시작/종료 때 두 서비스를 시작하고 정리한다.
+        manage_service: True 면 서버 시작/종료 때 모든 모듈을 시작하고 정리한다.
         stereo_service: 이미 만든 스테레오 서비스 (선택).
         multiview_service: 이미 만든 멀티 뷰 서비스 (선택).
         annotation_service: 이미 만든 라벨링 서비스 (선택). None 이면 app.yaml annotation 설정으로 만든다.
         auth: 이미 만든 로그인 객체 (선택). None 이면 app.yaml auth.enabled 와 data/users.json 으로 만든다.
+        model_repository: 이미 만든 3D 모델 저장소 (선택). None 이면 app.yaml models.root 폴더를 본다.
+        modeling_service: 이미 만든 MAVS 모델링 서비스 (선택). None 이면 app.yaml modeling 설정으로 만든다.
         **service_kwargs: CalibService 생성자로 넘길 인자 (fake, stream_width, jpeg_quality, auto_connect 등).
 
     반환:
@@ -81,12 +93,26 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
         enforce = auth.enabled and bool(ann_cfg.get("separate_people", True))
         annotation_service = AnnotationService(config_dir=svc.config_dir, dataset_dir=ds_dir, enforce_people=enforce,
                                                user_names=lambda: [u["name"] for u in auth.store.list()])
+    if model_repository is None:
+        models_root = (app_cfg.get("models") or {}).get("root") or DEFAULT_MODELS_ROOT
+        model_repository = ModelRepository(PROJECT_ROOT / models_root)  # 절대 경로면 그대로
+    if modeling_service is None:
+        modeling_service = modeling_from_config(app_cfg.get("modeling") or {}, PROJECT_ROOT,
+                                                stereo.pairs_root / "sessions", model_repository.root)
     multi.image_sink = annotation_service.add_image
     multi.calibration_lookup = svc.results_repo.active
 
+    # 서버와 함께 켜고 끄는 모듈. 새 기능은 여기에 등록하고 아래에서 라우터를 붙인다
+    modules = ServerModules()
+    if manage_service:
+        modules.register("mono", svc)
+        modules.register("stereo", stereo)
+        modules.register("multi", multi)
+        modules.register("mavs", modeling_service)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        """서버 시작 시 서비스(카메라·처리 스레드)를 시작하고, 종료 시 정리한다.
+        """서버 시작 시 등록한 모듈(카메라·처리 스레드·MAVS 예열)을 시작하고, 종료 시 정리한다.
 
         인자:
             app: FastAPI 앱.
@@ -95,29 +121,26 @@ def create_app(service: CalibService | None = None, manage_service: bool = True,
             시작 준비가 끝난 뒤 값 없이 한 번 넘긴다 (yield). 서버가 끝나면 이어서 정리한다.
         """
         try:
-            if manage_service:
-                svc.start()
-                stereo.start()
-                multi.start()
+            modules.start_all()
             yield
         finally:
-            if manage_service:
-                try:
-                    multi.stop()
-                    stereo.stop()
-                finally:
-                    svc.stop()
+            modules.stop_all()
 
     app = FastAPI(title="basler_calib_auto", lifespan=lifespan)
     app.include_router(mono_router(svc, arbiter))
+    app.include_router(settings_router(SettingsService(svc, stereo, multi), arbiter))
     app.include_router(stereo_router(stereo, arbiter))
     app.include_router(multiview_router(multi, arbiter))
     app.include_router(auth_router(auth))
     app.include_router(annotate_router(annotation_service))
+    app.include_router(model_router(model_repository, ModelOriginals(model_repository, modeling_service.scenes)))
+    app.include_router(modeling_router(modeling_service))
+    app.state.modules = modules
     app.state.service = svc
     app.state.multiview = multi
     app.state.annotation = annotation_service
     app.state.auth = auth
+    app.state.modeling = modeling_service
 
     # ------------------------------------------------------------------ 화면
     @app.get("/", include_in_schema=False)

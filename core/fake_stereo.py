@@ -18,7 +18,8 @@ import cv2
 import numpy as np
 
 from .errors import CameraNotOpenError
-from .fake import blank_frame, random_pose, render_board_view
+from .fake import FakeCamera, blank_frame, random_pose, render_board_view
+from .frame_speed import plan_speed
 from .profile import CONFIG_DIR, BoardSpec
 from .rig import ROLES, FramePair, RigProfile
 from .sync import FramePairer
@@ -256,12 +257,12 @@ class FakeStereoRig:
 
     # ------------------------------------------------------------------ 스트림 (StereoRig 와 같은 사용법)
     def start_stream(self) -> None:
-        """frame_rate 간격으로 쌍을 만드는 스트림 스레드를 시작한다."""
+        """두 대가 한 포트를 나눠 쓸 때의 자동 속도로 쌍을 만드는 스트림 스레드를 시작한다."""
         if self._thread is not None:
             return
         self._stop.clear()
         self.stream_error = None
-        period = 1.0 / max(self.profiles["left"].acquisition.frame_rate, 0.1)
+        period = 1.0 / min(plan_speed(self.profiles["left"], len(self.profiles)).fps, FakeCamera.max_fps)
 
         def run():
             """스트림 스레드 본체: 쌍을 만들어 역할별 최신 프레임으로 보관한다."""

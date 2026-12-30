@@ -6,7 +6,7 @@
 (core/multi.py, 서비스, 웹 화면은 고칠 필요 없음).
 
     mode = get_mode("interval")
-    mode.apply(cam, settings, fps_caps=[10])
+    mode.apply(cam, settings)
     nxt = mode.first_trigger(now, settings)
 """
 from __future__ import annotations
@@ -62,16 +62,12 @@ class RunMode(ABC):
     allows_autosave: bool = True  # 찍힐 때마다 자동 저장을 쓸 수 있는지
 
     @abstractmethod
-    def apply(self, cam, settings: "RunSettings", fps_caps: list[float]) -> float | None:
+    def apply(self, cam, settings: "RunSettings") -> None:
         """카메라에 이 방식을 적용한다 (스트림을 멈춘 상태에서 부른다).
 
         인자:
             cam: 카메라 (CameraBase).
             settings: 칸의 실행 설정.
-            fps_caps: 연속 모드 fps 상한 후보 (프로파일 값, 멀티 뷰 상한).
-
-        반환:
-            적용한 프레임 속도 (연속 모드) 또는 None.
         """
 
     def first_trigger(self, now: float, settings: "RunSettings") -> float | None:  # noqa: ARG002
@@ -99,12 +95,12 @@ class RunMode(ABC):
         """
         return None
 
-    def describe(self, settings: "RunSettings", applied_fps: float | None, triggers: int) -> str:  # noqa: ARG002
+    def describe(self, settings: "RunSettings", fps: float | None, triggers: int) -> str:  # noqa: ARG002
         """실행 중일 때 칸에 보여 줄 짧은 글.
 
         인자:
             settings: 칸의 실행 설정.
-            applied_fps: 적용한 프레임 속도 (연속 모드).
+            fps: 지금 프레임 속도.
             triggers: 이번 실행에서 찍은 장 수.
 
         반환:
@@ -124,40 +120,31 @@ class RunMode(ABC):
 
 @register_mode
 class ContinuousMode(RunMode):
-    """연속: 트리거 없이 정한 fps 로 계속 찍는다."""
-    key, label, fields = "continuous", "연속", ("fps",)
+    """연속: 트리거 없이 자동으로 정한 최대 속도로 계속 찍는다."""
+    key, label, fields = "continuous", "연속", ()
     allows_autosave = False  # 계속 찍히므로 자동 저장하면 디스크가 넘친다
 
-    def apply(self, cam, settings: "RunSettings", fps_caps: list[float]) -> float | None:
-        """트리거를 끄고 fps 를 정한다 (지정하지 않았으면 상한 후보 중 가장 작은 값).
+    def apply(self, cam, settings: "RunSettings") -> None:
+        """트리거를 끈다. 속도는 카메라를 열 때 정한 자동 최대 속도를 그대로 쓴다.
 
         인자:
             cam: 카메라.
-            settings: 칸의 실행 설정.
-            fps_caps: fps 상한 후보.
-
-        반환:
-            적용한 fps (정할 값이 없으면 None).
+            settings: 쓰지 않음.
         """
         cam.set_free_run()
-        caps = [c for c in fps_caps if c]
-        fps = settings.fps or (min(caps) if caps else None)
-        if fps:
-            cam.set_frame_rate(float(fps))
-        return fps
 
-    def describe(self, settings: "RunSettings", applied_fps: float | None, triggers: int) -> str:  # noqa: ARG002
+    def describe(self, settings: "RunSettings", fps: float | None, triggers: int) -> str:  # noqa: ARG002
         """'연속 10 fps'.
 
         인자:
             settings: 칸의 실행 설정.
-            applied_fps: 적용한 fps.
+            fps: 지금 프레임 속도.
             triggers: 쓰지 않음.
 
         반환:
             문자열.
         """
-        return f"연속 {applied_fps:g} fps" if applied_fps else "연속"
+        return f"연속 {round(fps, 1):g} fps" if fps else "연속"
 
 
 @register_mode
@@ -166,19 +153,14 @@ class IntervalMode(RunMode):
     key, label, fields = "interval", "주기 촬영", ("interval_s",)
     can_trigger = True
 
-    def apply(self, cam, settings: "RunSettings", fps_caps: list[float]) -> float | None:  # noqa: ARG002
+    def apply(self, cam, settings: "RunSettings") -> None:  # noqa: ARG002
         """소프트웨어 트리거 모드로 바꾼다.
 
         인자:
             cam: 카메라.
             settings: 쓰지 않음.
-            fps_caps: 쓰지 않음.
-
-        반환:
-            None.
         """
         cam.set_trigger("Software")
-        return None
 
     def first_trigger(self, now: float, settings: "RunSettings") -> float | None:  # noqa: ARG002
         """시작하자마자 첫 장.
@@ -206,12 +188,12 @@ class IntervalMode(RunMode):
         nxt = last_due + settings.interval_s
         return nxt if nxt > now else now + settings.interval_s
 
-    def describe(self, settings: "RunSettings", applied_fps: float | None, triggers: int) -> str:  # noqa: ARG002
+    def describe(self, settings: "RunSettings", fps: float | None, triggers: int) -> str:  # noqa: ARG002
         """'주기 2초 · 5장'.
 
         인자:
             settings: 칸의 실행 설정.
-            applied_fps: 쓰지 않음.
+            fps: 쓰지 않음.
             triggers: 찍은 장 수.
 
         반환:
@@ -226,26 +208,21 @@ class ManualMode(RunMode):
     key, label, fields = "manual", "수동 (한 장씩)", ()
     can_trigger = True
 
-    def apply(self, cam, settings: "RunSettings", fps_caps: list[float]) -> float | None:  # noqa: ARG002
+    def apply(self, cam, settings: "RunSettings") -> None:  # noqa: ARG002
         """소프트웨어 트리거 모드로 바꾼다.
 
         인자:
             cam: 카메라.
             settings: 쓰지 않음.
-            fps_caps: 쓰지 않음.
-
-        반환:
-            None.
         """
         cam.set_trigger("Software")
-        return None
 
-    def describe(self, settings: "RunSettings", applied_fps: float | None, triggers: int) -> str:  # noqa: ARG002
+    def describe(self, settings: "RunSettings", fps: float | None, triggers: int) -> str:  # noqa: ARG002
         """'수동 · 3장'.
 
         인자:
             settings: 쓰지 않음.
-            applied_fps: 쓰지 않음.
+            fps: 쓰지 않음.
             triggers: 찍은 장 수.
 
         반환:
@@ -259,26 +236,21 @@ class HardwareMode(RunMode):
     """외부 신호: 고른 입력선에 신호가 올 때 한 장 (배선 필요)."""
     key, label, fields = "hardware", "외부 신호", ("line",)
 
-    def apply(self, cam, settings: "RunSettings", fps_caps: list[float]) -> float | None:  # noqa: ARG002
+    def apply(self, cam, settings: "RunSettings") -> None:  # noqa: ARG002
         """입력선 트리거 모드로 바꾼다.
 
         인자:
             cam: 카메라.
             settings: 칸의 실행 설정 (line).
-            fps_caps: 쓰지 않음.
-
-        반환:
-            None.
         """
         cam.set_trigger(settings.line)
-        return None
 
-    def describe(self, settings: "RunSettings", applied_fps: float | None, triggers: int) -> str:  # noqa: ARG002
+    def describe(self, settings: "RunSettings", fps: float | None, triggers: int) -> str:  # noqa: ARG002
         """'외부 신호 Line1'.
 
         인자:
             settings: 칸의 실행 설정.
-            applied_fps: 쓰지 않음.
+            fps: 쓰지 않음.
             triggers: 쓰지 않음 (외부 신호는 PC 가 세지 않음).
 
         반환:

@@ -172,6 +172,7 @@ def random_pose(
 
 class FakeCamera(CameraBase):
     """Camera 와 같은 인터페이스(CameraBase)의 가짜 카메라."""
+    max_fps = 20.0  # 합성 영상을 만드는 최대 속도 (fps, PC 부담을 줄이려고 둔 값)
 
     def __init__(
         self,
@@ -236,6 +237,7 @@ class FakeCamera(CameraBase):
         elif self.board is None:
             raise ValueError("image_dir 또는 board 중 하나가 필요합니다.")
         self._open = True
+        self.use_max_speed()
 
     def close(self) -> None:
         """스트림을 멈추고 닫는다."""
@@ -283,6 +285,14 @@ class FakeCamera(CameraBase):
             fps: 프레임 속도 (fps).
         """
         self.profile.acquisition.frame_rate = float(fps)
+
+    def max_frame_rate(self) -> float | None:
+        """합성 영상을 만드는 최대 속도.
+
+        반환:
+            fps.
+        """
+        return self.max_fps
 
     def set_roi(self, x: int, y: int, w: int, h: int) -> None:  # noqa: ARG002
         """아무것도 하지 않는다 (인터페이스 맞춤용).

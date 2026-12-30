@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from .result_images import image_jpeg
 from .stereo_draw import side_by_side
 from .web_responses import (call_service, jpeg_response, mjpeg_response, result_file_response,
                             result_zip_response, status_stream)
@@ -247,14 +248,7 @@ def stereo_router(stereo, arbiter) -> APIRouter:
             JPEG 응답. 없거나 읽을 수 없으면 404.
         """
         path = call_service(stereo.raw_pair_file, kind, scene_id, name)
-        img = cv2.imread(str(path), cv2.IMREAD_COLOR)
-        if img is None:
-            raise HTTPException(404, "이미지를 읽을 수 없습니다.")
-        scale = max(100, min(w, 2000)) / img.shape[1]
-        if scale < 1:
-            img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        ok, jpeg = cv2.imencode(".jpg", img)
-        return jpeg_response(jpeg.tobytes() if ok else None)
+        return jpeg_response(call_service(image_jpeg, path, max(100, min(w, 2000))))
 
     @router.websocket("/ws/stereo/status")
     async def ws_status(ws: WebSocket):

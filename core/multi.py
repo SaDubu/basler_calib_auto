@@ -6,18 +6,18 @@ CameraGroup 을 상속해서 닫기·스트림·끊김 확인은 스테레오와
 
 효율:
     - 각 카메라는 pylon 'LatestImageOnly' 스트림 → 처리 쪽이 느려도 프레임이 쌓이지 않는다.
-    - max_fps 를 주면 카메라 프레임 속도를 그 이하로 낮춰서 GigE 대역폭과 PC 의 색 변환(디모자이크) 부담을 줄인다.
-      (프로파일 파일은 바꾸지 않고, 멀티 뷰로 연 동안만 적용)
+    - 프레임 속도와 패킷 간 지연은 카메라 기종과 묶음의 대수에 맞춰 자동으로 정한다 (core/frame_speed.py).
+      모든 카메라가 네트워크 포트 하나를 나눠 쓴다고 보고, 프레임이 깨지지 않는 가장 빠른 속도를 쓴다.
 
 카메라별 실행 제어 (칸마다 따로):
     - 실행 / 정지: 한 칸만 멈춰도 나머지는 계속 찍는다 (멈춘 칸은 대역폭을 쓰지 않는다).
-    - 실행 방식(RunSettings.mode): continuous(연속, 칸별 fps) / interval(주기 촬영, N초마다 소프트웨어 트리거)
+    - 실행 방식(RunSettings.mode): continuous(연속) / interval(주기 촬영, N초마다 소프트웨어 트리거)
       / manual(수동, '찍기'를 누를 때 한 장) / hardware(외부 신호 입력선으로 한 장씩).
     - 시작 지연(delay_s): '실행'을 누른 뒤 이 시간이 지나야 그 칸이 찍기 시작한다 → 칸마다 실행 시점을 다르게 할 수 있다.
     방식마다의 동작은 core/run_modes.py 의 RunMode 클래스가, 시작 지연·주기 트리거와 칸별 실행 상태는
     core/slot_scheduler.py 의 SlotScheduler 가 맡는다 (이 파일은 카메라 열기·설정만).
 
-    group = MultiCamera(devices[:4], max_fps=10)
+    group = MultiCamera(devices[:4])
     group.open(); group.start_stream()
     group.configure_slot(1, RunSettings(mode="interval", interval_s=2.0, delay_s=0.5))
     for slot in group.slots:
@@ -54,17 +54,13 @@ MAX_DELAY_S = 3600.0  # 시작 지연 최대 (초)
 class RunSettings:
     """칸 하나의 실행 방식 (지금 연결에만 적용, 프로파일 파일은 그대로)."""
     mode: str = "continuous"  # continuous / interval / manual / hardware
-    fps: float | None = None  # 연속 모드 프레임 속도 (None = 프로파일 값과 멀티 뷰 상한 중 작은 값)
     interval_s: float = 1.0  # 주기 촬영 간격 (초)
     delay_s: float = 0.0  # '실행' 뒤 첫 촬영(또는 연속 시작)까지 기다릴 시간 (초)
     line: str = "Line1"  # 외부 신호 입력선
     autosave: bool = False  # 트리거로 찍힌 장마다 데이터셋에 저장 (연속 모드에서는 쓸 수 없음)
 
-    def validate(self, max_fps: float | None = None) -> "RunSettings":
+    def validate(self) -> "RunSettings":
         """값을 검사해서 정리한 복사본을 돌려준다.
-
-        인자:
-            max_fps: 연속 모드 fps 상한 (None 이면 상한 없음).
 
         반환:
             검사한 RunSettings.
@@ -74,12 +70,6 @@ class RunSettings:
         """
         r = copy.copy(self)
         mode = get_mode(r.mode)
-        if r.fps is not None:
-            r.fps = float(r.fps)
-            if not 0.1 <= r.fps <= 1000:
-                raise CameraError("프레임 속도는 0.1 ~ 1000 fps 사이여야 합니다.")
-            if max_fps and r.fps > max_fps:
-                raise CameraError(f"프레임 속도는 이 카메라 최대 {max_fps:g} fps 이하로 정하세요.")
         r.interval_s = float(r.interval_s)
         if not MIN_INTERVAL_S <= r.interval_s <= MAX_INTERVAL_S:
             raise CameraError(f"촬영 간격은 {MIN_INTERVAL_S:g} ~ {MAX_INTERVAL_S:g} 초 사이여야 합니다.")
@@ -109,7 +99,7 @@ class RunSettings:
         """일부 항목만 바꾼 새 설정 (검사는 validate 에서).
 
         인자:
-            changes: 바꿀 항목 (mode, fps, interval_s, delay_s, line, autosave).
+            changes: 바꿀 항목 (mode, interval_s, delay_s, line, autosave).
 
         반환:
             새 RunSettings.
@@ -126,7 +116,7 @@ class RunSettings:
         """화면(JSON)용 dict.
 
         반환:
-            {mode, mode_name, fps, interval_s, delay_s, line, autosave}.
+            {mode, mode_name, interval_s, delay_s, line, autosave}.
         """
         return {**asdict(self), "mode_name": self.mode_obj.label}
 
@@ -142,7 +132,6 @@ class CameraSlot:
     error: str | None = None  # 열기 실패 / 끊김 이유 (정상이면 None)
     info: dict[str, Any] = field(default_factory=dict)  # 카메라 정보 캐시 (모델, 시리얼, 해상도)
     run: RunSettings = field(default_factory=RunSettings)  # 실행 방식 (바꿀 때는 MultiCamera.configure_slot)
-    max_fps: float | None = None  # 이 카메라 프로파일의 원래 프레임 속도 (연속 모드 fps 상한)
 
     @property
     def key(self) -> str:
@@ -188,7 +177,7 @@ class CameraSlot:
 
         반환:
             {index, device_id, name, serial, model, profile, ok, error, width, height, exposure_us, gain_db, frame_rate,
-             max_fps, run}.
+             run}. frame_rate 는 자동으로 정한 속도.
         """
         acq = self.profile.acquisition if self.profile else None
         return {
@@ -199,48 +188,24 @@ class CameraSlot:
             "ok": self.ok, "error": self.error,
             "width": self.info.get("width"), "height": self.info.get("height"),
             "exposure_us": acq.exposure_us if acq else None, "gain_db": acq.gain_db if acq else None,
-            "frame_rate": acq.frame_rate if acq else None, "max_fps": self.max_fps,
+            "frame_rate": round(acq.frame_rate, 1) if acq else None,
             "run": self.run.to_dict(),
         }
-
-
-def value_for_count(table: dict[int, Any] | None, count: int) -> int | None:
-    """카메라 수별 표에서 값을 고른다 (GigE 패킷 간 지연 틱 등, 정수로 돌려준다).
-
-    인자:
-        table: {카메라 수: 값}. 키는 문자열이어도 된다 (YAML).
-        count: 묶음의 카메라 수.
-
-    반환:
-        그 수의 값, 없으면 그보다 작은 가장 큰 수의 값. 표가 비었거나 맞는 키가 없으면 None.
-    """
-    if not table:
-        return None
-    keys = sorted(int(k) for k in table if int(k) <= count)
-    if not keys:
-        return None
-    values = {int(k): int(v) for k, v in table.items()}
-    return values[keys[-1]]
 
 
 class MultiCamera(CameraGroup):
     """카메라 최대 8대 묶음. 카메라마다 자기 프로파일(노출·게인·포맷)을 그대로 쓴다."""
 
     def __init__(self, devices: list[dict[str, Any]], config_dir: Path = CONFIG_DIR,
-                 max_fps: float | None = None, profiles: dict[str, str] | None = None,
-                 fake_kwargs_for: Callable[[int, dict], dict] | None = None,
-                 inter_packet_delay: dict[int, int] | None = None):
+                 profiles: dict[str, str] | None = None,
+                 fake_kwargs_for: Callable[[int, dict], dict] | None = None):
         """열 장치 목록을 슬롯으로 만든다 (열기는 open()).
 
         인자:
             devices: 장치 dict 목록 (discover_cameras 의 항목). 최대 MAX_CAMERAS 대.
             config_dir: 설정 폴더.
-            max_fps: 카메라 프레임 속도 상한 (None 이면 프로파일 값 그대로).
             profiles: {장치 ID: 프로파일 이름} 강제 지정 (없으면 장치에 맞는 것 자동 선택).
             fake_kwargs_for: 가상 카메라일 때 FakeCamera 에 넘길 인자를 만드는 함수 (슬롯 번호, 장치) → dict.
-            inter_packet_delay: {카메라 수: GigE 패킷 간 지연(틱)}. 묶음의 카메라 수에 맞는 값을 모든 칸에 건다
-                (그 수가 없으면 그보다 작은 가장 큰 수의 값). None 이면 프로파일 값 그대로.
-                한 네트워크 카드를 여러 대가 나눠 쓸 때 전송이 겹쳐 프레임이 깨지는 것을 막는다.
 
         예외:
             CameraError: 장치가 없거나 MAX_CAMERAS 보다 많거나 같은 장치가 두 번 들어 있을 때.
@@ -254,9 +219,7 @@ class MultiCamera(CameraGroup):
         if len(set(ids)) != len(ids):
             raise CameraError("같은 카메라를 두 번 고를 수 없습니다.")
         self.config_dir = Path(config_dir)  # 설정 폴더
-        self.max_fps = max_fps  # 프레임 속도 상한 (fps)
         self.fake_kwargs_for = fake_kwargs_for  # 가상 카메라 인자 생성 함수
-        self.shared_delay = value_for_count(inter_packet_delay, len(devices))  # 칸마다 걸 GevSCPD (None = 프로파일)
         self._streaming = False  # start_stream() 했는지 (다시 연 칸도 바로 스트림을 시작하기 위해)
         self.scheduler = SlotScheduler()  # 칸별 실행 상태, 시작 지연, 자동 트리거
         profiles = profiles or {}
@@ -299,19 +262,13 @@ class MultiCamera(CameraGroup):
                 kwargs = {}
             cam, prof = open_device(slot.device, profile=prof, config_dir=self.config_dir, **kwargs)
             cam.profile = prof = copy.deepcopy(prof)   # 칸마다 자기 프로파일 복사본 (노출·게인을 따로 바꿈)
+            cam.link_share = len(self.slots)   # 묶음 전체가 한 포트를 나눠 쓴다고 보고 속도를 정한다
             cam.open()
-            if self.shared_delay is not None:
-                cam.set_inter_packet_delay(self.shared_delay)
-            slot.max_fps = float(prof.acquisition.frame_rate)
-            if self.max_fps and prof.acquisition.frame_rate > self.max_fps:
-                prof.acquisition.frame_rate = float(self.max_fps)
-                cam.set_frame_rate(self.max_fps)
             slot.cam, slot.profile, slot.error = cam, prof, None
             slot.info = cam.info()
             self.cams[slot.key] = cam
-            self.scheduler.set_applied_fps(index, prof.acquisition.frame_rate)
-            if slot.run.mode != "continuous" or slot.run.fps:
-                self._apply_run(slot)
+            if slot.run.mode != "continuous":
+                slot.run.mode_obj.apply(cam, slot.run)
             if self._streaming and self.scheduler.is_running(index):
                 self.scheduler.begin(slot)
         except Exception as e:
@@ -359,17 +316,6 @@ class MultiCamera(CameraGroup):
             fn: 함수 (칸 번호) 또는 None.
         """
         self.scheduler.on_trigger = fn
-
-    def _apply_run(self, slot: CameraSlot) -> None:
-        """칸의 실행 방식을 카메라에 적용한다 (스트림을 멈춘 상태에서 부른다). 실제 동작은 방식 객체가 정한다.
-
-        인자:
-            slot: 칸.
-        """
-        fps = slot.run.mode_obj.apply(slot.cam, slot.run, [slot.max_fps, self.max_fps])
-        if fps:
-            slot.profile.acquisition.frame_rate = float(fps)
-        self.scheduler.set_applied_fps(slot.index, fps or slot.profile.acquisition.frame_rate)
 
     def start_slot(self, index: int) -> CameraSlot:
         """칸 하나를 실행한다 (다른 칸은 그대로). 열려 있지 않은 칸은 '실행' 표시만 하고 다시 열 때 시작한다.
@@ -420,7 +366,7 @@ class MultiCamera(CameraGroup):
             CameraError: 값이 잘못되었거나 카메라가 그 방식을 지원하지 않을 때 (이때는 예전 방식으로 되돌린다).
         """
         slot = self._slot(index)
-        new = run.validate(slot.max_fps)
+        new = run.validate()
         sched = self.scheduler
         with sched.locked():
             old = slot.run
@@ -432,11 +378,11 @@ class MultiCamera(CameraGroup):
             sched.pause(index)
             try:
                 slot.run = new
-                self._apply_run(slot)
+                new.mode_obj.apply(slot.cam, new)
             except Exception as e:
                 slot.run = old
                 try:
-                    self._apply_run(slot)
+                    old.mode_obj.apply(slot.cam, old)
                 finally:
                     if was_running:
                         sched.begin(slot)
@@ -588,7 +534,7 @@ class MultiCamera(CameraGroup):
         """칸별 요약 정보.
 
         반환:
-            {count, max_fps, slots: [slot_summary(i), ...]}.
+            {count, slots: [slot_summary(i), ...]}.
         """
-        return {"count": len(self.slots), "max_fps": self.max_fps,
+        return {"count": len(self.slots),
                 "slots": [self.slot_summary(s.index) for s in self.slots]}

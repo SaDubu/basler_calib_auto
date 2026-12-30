@@ -1,0 +1,28 @@
+# Basler ace 2 a2A2048-37gcBAS (컬러) 를 흑백(Mono8)으로 쓰는 프로파일.
+# 짝 카메라가 흑백(a2A2048-37gmBAS)일 때만 쓴다. 좌우의 채널 수가 다르면 원본 쌍 저장과 MAVS 복원을 할 수 없다.
+# 컬러 두 대로 쓸 때는 a2a2048-37gcbas.yaml (BayerRG8) 을 쓴다. 나머지 값의 근거도 그 파일에 있다.
+
+camera:
+  model: a2A2048-37gcBAS
+  serial: null               # 스테레오에서는 리그 설정(config/rigs/)에서 좌/우를 시리얼로 지정
+  ip: null
+  interface: GigE
+
+sensor:
+  width: 2048
+  height: 1536
+  pixel_size_um: 2.25
+  shutter: global
+
+lens:
+  focal_length_mm: 6.0       # 두 카메라에 같은 렌즈를 쓴다. 렌즈를 끼우면 표기값과 맞춘다
+
+acquisition:
+  pixel_format: Mono8        # 카메라가 밝기로 바꿔 보낸다 (2026-12-28 실물 확인)
+  exposure_us: 5000
+  gain_db: 0.0
+
+# 프레임 속도와 패킷 간 지연은 카메라 기종과 대수에 맞춰 자동으로 정하므로 적지 않는다 (core/frame_speed.py)
+gige:
+  packet_size: 1500
+  heartbeat_timeout_ms: 3000

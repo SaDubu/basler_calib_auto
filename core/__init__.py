@@ -9,11 +9,13 @@ from .errors import (CameraError, CameraNotFoundError, CameraNotOpenError, GrabE
                      ProfileError)
 from .profile import (CONFIG_DIR, PROJECT_ROOT, BoardSpec, CameraProfile, list_profiles,
                       load_app_config, load_board, load_calibration_config, load_profile)
+from .config_edit import ACQUISITION_KEYS, save_acquisition, save_board
 from .base import CameraBase, FrameBuffer
 from .camera import Camera, list_devices
 from .fake import FakeCamera
 from .discovery import (DeviceInfo, discover_cameras, find_device, open_device, placeholder_devices,
                         practice_devices)
+from .frame_speed import SpeedPlan, plan_speed
 from .group import CameraGroup
 from .multi import MAX_CAMERAS, TRIGGER_LINES, CameraSlot, MultiCamera, RunSettings
 from .run_modes import RUN_MODE_TYPES, RUN_MODES, RunMode, get_mode, register_mode
@@ -49,6 +51,7 @@ __all__ = [
     "CameraGroup", "MultiCamera", "CameraSlot", "MAX_CAMERAS", "RunSettings", "RUN_MODES", "TRIGGER_LINES",
     "RunMode", "RUN_MODE_TYPES", "get_mode", "register_mode", "RunStatus", "SlotScheduler",
     "CameraProfile", "BoardSpec", "load_profile", "load_board", "list_profiles",
+    "SpeedPlan", "plan_speed", "ACQUISITION_KEYS", "save_acquisition", "save_board",
     "load_app_config", "load_calibration_config", "CONFIG_DIR", "PROJECT_ROOT",
     "CameraError", "CameraNotFoundError", "CameraNotOpenError", "GrabError", "ProfileError",
 ]

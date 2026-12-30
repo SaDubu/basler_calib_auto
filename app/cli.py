@@ -195,8 +195,8 @@ def cmd_guided(args):
     if args.fake:
         from calib.simulate import SimulatedHand
         from core import FakeCamera
-        prof.acquisition.frame_rate = 30.0   # 합성 렌더링 속도에 맞춤
         cam = FakeCamera(prof, board=board, pose_provider=SimulatedHand(session))
+        cam.max_fps = 30.0   # 합성 렌더링 속도에 맞춤
     else:
         cam = open_camera(prof)
     with cam:

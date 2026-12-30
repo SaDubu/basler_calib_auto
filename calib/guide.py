@@ -2,9 +2,11 @@
 
 화면을 3x3 위치로 나누고, 위치마다 5개 포즈(정면 + 상하좌우로 약 30° 기울임)를 만든다.
 각 목표는 실제 보드 치수와 근사 카메라 행렬로 화면에 투영한 사각형(기울이면 사다리꼴)이다.
+찍는 순서는 random_capture_order() 가 정한다: 정면은 모두 먼저, 기울임은 방향이 고르게 섞이도록 무작위로.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 import cv2
@@ -37,7 +39,7 @@ POSE_LABEL_EN = {
 @dataclass
 class GuideTarget:
     """가이드 목표 하나: 화면 위치(3x3 칸), 포즈(정면/기울임), 목표 자세(rvec, tvec), 화면상 윤곽, 진행 상태."""
-    id: int  # 목표 번호 (촬영 순서)
+    id: int  # 목표 번호 (위치·자세마다 고정. 사진 이름의 tNN 이며, 찍는 순서와는 다르다)
     pos: tuple[int, int]          # (col, row) 위치 격자
     pose: str                     # POSES 이름
     rvec: np.ndarray  # 목표 보드 회전 벡터
@@ -225,6 +227,40 @@ def generate_targets(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int
                                    outline=outline.reshape(4, 2).astype(np.float32),
                                    yaw_deg=yaw, pitch_deg=pitch))
     return targets
+
+
+def random_capture_order(targets: list[GuideTarget], rng: np.random.Generator) -> list[int]:
+    """찍는 순서를 정한다: 정면은 모두 먼저(만든 순서 그대로), 그 다음 기울임을 무작위로.
+
+    중간에 멈춰도 한 방향으로 몰리지 않게, 네 방향을 한 번씩 뽑는 묶음을 되풀이한다 (묶음 안의 방향 순서는 무작위).
+    위치는 기울임을 가장 적게 배정한 곳 중에서 무작위로 고르고, 바로 앞과 같은 위치는 되도록 피한다.
+
+    인자:
+        targets: generate_targets() 가 만든 목표 목록 (목표 번호는 바꾸지 않는다).
+        rng: 난수 생성기 (np.random.default_rng()). 테스트에서는 시드를 고정해서 넘긴다.
+
+    반환:
+        목표 번호(id) 목록 (모든 목표가 한 번씩).
+
+    사용 예:
+        order = random_capture_order(targets, np.random.default_rng())
+    """
+    front = POSES[0][0]
+    order = [t.id for t in targets if t.pose == front]
+    left: dict[str, list[GuideTarget]] = {}  # 자세별로 아직 순서를 정하지 않은 기울임 목표
+    for t in targets:
+        if t.pose != front:
+            left.setdefault(t.pose, []).append(t)
+    used: Counter = Counter()                # 위치별로 배정한 기울임 수
+    last: tuple[int, int] | None = None      # 바로 앞에 배정한 위치
+    while any(left.values()):
+        for pose in rng.permutation([p for p, rest in left.items() if rest]):
+            t = min(left[pose], key=lambda x: (used[x.pos], x.pos == last, rng.random()))
+            left[pose].remove(t)
+            used[t.pos] += 1
+            last = t.pos
+            order.append(t.id)
+    return order
 
 
 def min_working_distance(board: BoardSpec, K: np.ndarray, image_size: tuple[int, int],

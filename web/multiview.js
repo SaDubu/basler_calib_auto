@@ -106,8 +106,7 @@
     if (document.activeElement !== layoutSel) layoutSel.value = String(s.layout || 0);
     $("#multiGrid").disabled = s.focus === null || s.focus === undefined;
     $("#multiPerf").textContent = s.connected
-      ? `${s.cells}칸 (${s.cols}x${s.rows}) · 화면 ${s.display_fps} fps · 카메라 상한 ${s.max_fps ?? "없음"} fps`
-        + (s.inter_packet_delay != null ? ` · 패킷 간 지연 ${s.inter_packet_delay}` : "")
+      ? `${s.cells}칸 (${s.cols}x${s.rows}) · 화면 ${s.display_fps} fps`
       : (s.error || "");
     $("#multiSlots").innerHTML = s.slots.map((sl) =>
       `<tr data-i="${sl.index}" class="${sl.index === s.selected ? "sel" : ""}"><td>${sl.index + 1}</td>` +
@@ -206,7 +205,7 @@
     $("#multiSlotInfo").innerHTML =
       `<dt>이름</dt><dd>${esc(sl.name)}</dd><dt>시리얼</dt><dd>${esc(sl.serial)}</dd>` +
       `<dt>모델</dt><dd>${esc(sl.model || "-")}</dd><dt>해상도</dt><dd>${sl.width ? `${sl.width}x${sl.height}` : "-"}</dd>` +
-      `<dt>프레임 속도</dt><dd>${sl.frame_rate ?? "-"} fps 설정 · ${sl.fps} fps 받음</dd>`;
+      `<dt>프레임 속도</dt><dd>자동 ${sl.frame_rate ?? "-"} fps · ${sl.fps} fps 받음</dd>`;
     $("#multiSnapshot").href = `${apiRoot}/cameras/${sl.index}/frame.jpg`;
     renderRunPanel(sl);
     const key = `${sl.index}|${sl.device_id}|${sl.profile}|${sl.ok}`;
@@ -235,8 +234,6 @@
     $("#multiMode").innerHTML = Object.entries(state.run_modes).map(([k, m]) =>
       `<option value="${esc(k)}" ${k === r.mode ? "selected" : ""}>${esc(m.label)}</option>`).join("");
     $("#multiLine").innerHTML = state.trigger_lines.map((l) => `<option ${l === r.line ? "selected" : ""}>${l}</option>`).join("");
-    $("#multiFps").value = r.fps ?? "";
-    $("#multiFps").placeholder = `자동 (≤ ${sl.max_fps ?? "-"})`;
     $("#multiInterval").value = r.interval_s;
     $("#multiDelay").value = r.delay_s;
     $("#multiAutosave").checked = !!r.autosave;
@@ -313,7 +310,7 @@
     const allowsAutosave = !!(state.run_modes[mode] || {}).allows_autosave;
     runKey = "";
     command(`/cameras/${sel()}/run`, {
-      mode, fps: num("#multiFps") ?? 0, interval_s: num("#multiInterval"), delay_s: num("#multiDelay") ?? 0,
+      mode, interval_s: num("#multiInterval"), delay_s: num("#multiDelay") ?? 0,
       line: $("#multiLine").value, autosave: allowsAutosave && $("#multiAutosave").checked,
     }, `${sel() + 1}번 칸 실행 방식을 바꿨습니다.`);
   };

@@ -38,7 +38,6 @@ class _RunState:
     start_at: float | None = None  # 시작 지연 중이면 실제로 시작할 시각 (time.monotonic)
     next_trigger: float | None = None  # 다음 자동 트리거 시각 (time.monotonic)
     triggers: int = 0  # 이번 실행에서 보낸 트리거 수
-    applied_fps: float | None = None  # 연속 모드에서 실제로 적용한 fps
 
 
 @dataclass(frozen=True)
@@ -167,16 +166,6 @@ class SlotScheduler:
             st = self._state(index)
             st.start_at = st.next_trigger = None
 
-    def set_applied_fps(self, index: int, fps: float | None) -> None:
-        """연속 모드에서 실제로 적용한 fps 를 기록한다 (화면 글에 씀).
-
-        인자:
-            index: 칸 번호.
-            fps: 적용한 fps (None 이면 모름).
-        """
-        with self._lock:
-            self._state(index).applied_fps = fps
-
     def begin(self, slot: "CameraSlot") -> None:
         """칸 시작: 시작 지연이 있으면 예약만, 없으면 바로 스트림 시작.
 
@@ -258,8 +247,7 @@ class SlotScheduler:
         now = time.monotonic()
         with self._lock:
             st = self._state(slot.index)
-            running, start_at, nxt, triggers, fps = (st.running, st.start_at, st.next_trigger, st.triggers,
-                                                     st.applied_fps)
+            running, start_at, nxt, triggers = st.running, st.start_at, st.next_trigger, st.triggers
         if not slot.ok:
             state, text = "error", "오류"
         elif not running:
@@ -267,7 +255,7 @@ class SlotScheduler:
         elif start_at is not None:
             state, text = "waiting", f"시작까지 {max(0.0, start_at - now):.1f}초 · {mode.label}"
         else:
-            state, text = "running", mode.describe(slot.run, fps, triggers)
+            state, text = "running", mode.describe(slot.run, slot.profile.acquisition.frame_rate, triggers)
         return RunStatus(
             state=state, running=running,
             starts_in_s=round(max(0.0, start_at - now), 1) if start_at is not None else None,

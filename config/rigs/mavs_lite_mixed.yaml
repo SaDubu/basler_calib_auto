@@ -1,0 +1,20 @@
+# 지금 연결된 a2A2048 두 대(컬러 1대 + 흑백 1대)로 만든 임시 리그. 2026-12-28 실물로 연결을 확인했다.
+# 제품 기준(컬러 2대)은 mavs_lite.yaml 이다. 카메라를 같은 모델로 맞추면 그쪽에 시리얼을 적고 이 파일은 쓰지 않는다.
+rig:
+  name: mavs_lite_mixed
+  cameras:                          # 좌우는 임시로 정했다. 거치한 뒤 왼쪽 렌즈를 가려 확인하고 다르면 두 줄의 시리얼과 프로파일을 함께 바꾼다
+    - {role: left,  profile: a2a2048-37gcbas-mono8, serial: "41949686"}   # 컬러 카메라를 흑백으로 사용
+    - {role: right, profile: a2a2048-37gmbas,       serial: "41951866"}
+  nominal_baseline_mm: 387          # 아래 세 값은 mavs_lite.yaml 과 같은 설계값. 실제 배치에 맞게 고친다
+  nominal_toe_in_deg: 8
+  working_range_mm: [747, 1222]
+
+sync:
+  mode: action                      # 배선 없이 이더넷 명령 한 번으로 두 대를 동시에 찍는다 (실측 수신 시각 차 평균 0.4 ms)
+  trigger_hz: 5
+  max_pair_dt_ms: 30
+  action:
+    device_key: 1
+    group_key: 1
+    group_mask: 0xFFFFFFFF
+    broadcast: 192.168.10.255       # 카메라 서브넷의 브로드캐스트 주소

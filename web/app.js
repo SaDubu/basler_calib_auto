@@ -99,7 +99,7 @@ async function act(path, body, okMsg) {
 document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === b));
   const stereoTab = b.dataset.tab.startsWith("stereo");
-  $("#camChip").hidden = stereoTab || b.dataset.tab === "multi" || b.dataset.tab === "annotate";
+  $("#camChip").hidden = stereoTab || ["multi", "annotate", "models"].includes(b.dataset.tab);
   $("#stereoChip").hidden = !stereoTab;
   document.querySelectorAll(".tab-page").forEach((p) =>
     p.classList.toggle("active", p.id === "tab-" + b.dataset.tab));
@@ -107,7 +107,6 @@ document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () 
   // 결과 탭을 떠나면 왜곡 보정 영상을 닫는다 (보이지 않는데 서버가 계속 계산하지 않게)
   if (b.dataset.tab !== "results" && $("#undistBox")) $("#undistBox").innerHTML = "";
   if (b.dataset.tab === "results") loadResults();
-  if (b.dataset.tab === "settings") loadProfiles();
   if (b.dataset.tab === "live") {
     if (!$("#stream").getAttribute("src")) startStream();
   } else {
@@ -251,6 +250,7 @@ function renderStatus(s) {
 
   renderMap(sess);
   renderCal(s.last_calibration);
+  window.onMonoStatus?.(s);   // 설정 탭 (settings.js)
 }
 
 // 촬영된 사진 축소본 (최근 10장). 새 사진이 찍히면 카드가 잠깐 초록으로 깜빡인다.
@@ -594,33 +594,6 @@ async function renderCapturedImages(box, listUrl, imgBase, stereo = false, recap
     el.onkeydown = (e) => { if (e.key === "Enter") open(Number(el.dataset.i)); };
   });
 }
-
-// ------------------------------------------------------------------ 설정 보기
-let profileData = null;
-
-// 프로파일 목록과 기준값을 받아 '설정 보기' 탭을 채운다.
-async function loadProfiles() {
-  try {
-    profileData = await api("/api/profiles");
-    const sel = $("#profileSelect");
-    sel.innerHTML = profileData.profiles.map((p) =>
-      `<option value="${esc(p.name)}" ${p.name === profileData.active ? "selected" : ""}>${esc(p.name)}${p.name === profileData.active ? " (사용 중)" : ""}</option>`).join("");
-    showProfile();
-    $("#configView").textContent = JSON.stringify({ board: profileData.board, ...profileData.calibration_config }, null, 2);
-  } catch (e) {
-    toast(e.message);
-  }
-}
-// 선택한 프로파일의 내용을 보여준다.
-function showProfile() {
-  const p = profileData.profiles.find((x) => x.name === $("#profileSelect").value);
-  $("#profileView").textContent = p ? JSON.stringify(p.error ? { error: p.error } :
-    { ...p.profile, "근사 카메라 행렬 (가이드용)": p.approx_K || p.approx_K_error }, null, 2) : "";
-}
-$("#profileSelect").onchange = showProfile;
-$("#btnProfile").onclick = async () => {
-  if (await act("/api/profiles/active", { name: $("#profileSelect").value }, "프로파일을 바꿨습니다")) loadProfiles();
-};
 
 // ------------------------------------------------------------------ 좌우 반전 (표시만)
 // 선택은 이 브라우저에 기억하고, 서버 영상에 적용되도록 알려준다.

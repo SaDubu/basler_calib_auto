@@ -27,6 +27,7 @@ from calib.capture_policy import FrameState, GuidedSession
 from calib.guide import min_working_distance
 from core import FakeCamera, ProfileError
 from .errors import ServiceError
+from .settings_service import check_same_board
 
 if TYPE_CHECKING:   # 순환 import 없이 타입만 쓴다
     from .service import CalibService
@@ -217,6 +218,7 @@ class SessionController:
         cam_meta = meta.get("camera") or {}
         if cam_meta.get("width") and (cam_meta["width"], cam_meta.get("height")) != tuple(profile.image_size):
             raise ServiceError("결과를 만든 영상 크기와 지금 카메라 설정의 영상 크기가 다릅니다.")
+        check_same_board(meta.get("board"), board)
         try:
             # 사진 검출은 몇 초 걸릴 수 있어 잠금 밖에서 한다 (영상 갱신이 멈추지 않게)
             session = GuidedSession(profile, board, cfg, out)

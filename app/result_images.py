@@ -133,7 +133,10 @@ def _read_scaled(path: Path, width: int) -> np.ndarray | None:
         flag = cv2.IMREAD_REDUCED_COLOR_4
     elif width <= 1300:
         flag = cv2.IMREAD_REDUCED_COLOR_2
-    img = cv2.imread(str(path), flag)
+    try:
+        img = cv2.imdecode(np.fromfile(path, np.uint8), flag)  # cv2.imread 는 Windows 에서 한글 경로를 읽지 못한다
+    except (OSError, cv2.error):  # 읽을 수 없거나 빈 파일
+        return None
     if img is None:
         return None
     if img.shape[1] > width:
@@ -158,6 +161,25 @@ def _jpeg(img: np.ndarray) -> bytes:
     if not ok:
         raise ValueError("JPEG 로 만들 수 없습니다.")
     return buf.tobytes()
+
+
+def image_jpeg(path: Path, width: int) -> bytes:
+    """사진 파일 하나의 축소 JPEG.
+
+    인자:
+        path: 사진 경로.
+        width: 최대 가로 크기 (px, 64~2400).
+
+    반환:
+        JPEG 바이트.
+
+    예외:
+        FileNotFoundError: 읽을 수 없는 파일일 때.
+    """
+    img = _read_scaled(path, _clamp_width(width))
+    if img is None:
+        raise FileNotFoundError(path.name)
+    return _jpeg(img)
 
 
 def _clamp_width(width: int) -> int:
